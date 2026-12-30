@@ -50,6 +50,34 @@ Standard transcription tools (such as Otter.ai) treat every meeting participant 
    4. Admin approves or rejects the request.
    5. On approval, temporary access is granted (e.g., 24 hours) and logged in the audit trail.
 
+## Quick Start (Working MVP)
+
+The MVP runs on **Node.js >= 20** with zero external dependencies (using `node:crypto` AES-256-GCM encryption, HS256 JWT auth, and a JSON store mirroring [db/schema.sql](db/schema.sql)):
+
+```bash
+npm start
+# Open http://localhost:3000
+```
+
+Run the automated test suite:
+
+```bash
+npm test
+```
+
+### Demo Accounts (password: `password123`)
+
+| Role Level | Role | Email |
+| --- | --- | --- |
+| Level 1 | Admin / CEO / Board | `admin@securemeet.local` |
+| Level 2 | Manager / HOD | `manager@securemeet.local` |
+| Level 3 | Staff / Member | `staff@securemeet.local` |
+| Level 4 | Guest / Intern | `guest@securemeet.local` |
+
+### PDF Output Layout
+
+PDF export (`/api/meetings/:id/export/pdf`) and print preview (`/api/meetings/:id/export/html`) are wired through the pluggable module [src/pdf-layout.js](src/pdf-layout.js). The current template is a provisional placeholder; final branding, headers, and visual styling will be updated once the layout reference pictures are provided.
+
 ## Documentation
 
 - [Architecture & Backbone Strategy](docs/architecture.md) — System architecture, TranscrIA comparison, and reverse-engineering plan.

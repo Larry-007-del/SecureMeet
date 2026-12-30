@@ -1,0 +1,16 @@
+{
+  "name": "securemeet",
+  "version": "0.1.0",
+  "description": "Confidential Meeting Minutes Generator with Speech-to-Text, structured minutes, role-based redaction, audited disclosure workflow, and version rollback.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/*.test.js",
+    "seed": "node src/seed.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

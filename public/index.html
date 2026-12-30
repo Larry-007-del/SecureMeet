@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SecureMeet — Confidential Meeting Minutes</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">SM</span>
+      <div>
+        <strong>SecureMeet</strong>
+        <small>Confidential Meeting Minutes &amp; Role-Based Redaction</small>
+      </div>
+    </div>
+    <div class="auth-bar" id="auth-bar">
+      <span class="muted">Not signed in</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Login View -->
+    <section id="login-view" class="card login-card">
+      <h1>Sign in to SecureMeet</h1>
+      <p class="muted">Select a demo hierarchy tier (password: <code>password123</code>) or enter credentials to compare role-filtered minutes.</p>
+
+      <div class="demo-grid">
+        <button class="demo-btn" data-email="admin@securemeet.local">
+          <strong>Level 1</strong>
+          <span>Admin / CEO / Board</span>
+        </button>
+        <button class="demo-btn" data-email="manager@securemeet.local">
+          <strong>Level 2</strong>
+          <span>Manager / HOD</span>
+        </button>
+        <button class="demo-btn" data-email="staff@securemeet.local">
+          <strong>Level 3</strong>
+          <span>Staff / Member</span>
+        </button>
+        <button class="demo-btn" data-email="guest@securemeet.local">
+          <strong>Level 4</strong>
+          <span>Guest / Intern</span>
+        </button>
+      </div>
+
+      <form id="login-form" class="form-row">
+        <input type="email" id="login-email" placeholder="Email" required />
+        <input type="password" id="login-password" placeholder="Password" value="password123" required />
+        <button type="submit" class="btn primary">Sign in</button>
+      </form>
+      <div id="login-error" class="error hidden"></div>
+    </section>
+
+    <!-- App View -->
+    <section id="app-view" class="hidden">
+      <nav class="tabs">
+        <button class="tab active" data-tab="meetings">Meetings &amp; Minutes</button>
+        <button class="tab" data-tab="disclosures">Disclosures <span id="disclosure-badge" class="pill">0</span></button>
+        <button class="tab admin-only" data-tab="new-meeting">New Meeting</button>
+        <button class="tab admin-only" data-tab="audit">Audit Log</button>
+      </nav>
+
+      <!-- Tab: Meetings -->
+      <div id="tab-meetings" class="tab-panel">
+        <div class="split">
+          <aside class="card sidebar">
+            <h3>Meetings</h3>
+            <div id="meetings-list" class="list"></div>
+          </aside>
+
+          <div class="card detail" id="meeting-detail">
+            <p class="muted">Select a meeting to view role-filtered minutes.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Disclosures -->
+      <div id="tab-disclosures" class="tab-panel hidden">
+        <div class="card">
+          <h3>Disclosure Requests</h3>
+          <p class="muted">Users request temporary access to redacted items. Admins approve (24h TTL) or reject every request, logged in the audit trail.</p>
+          <div id="disclosures-list"></div>
+        </div>
+      </div>
+
+      <!-- Tab: New Meeting -->
+      <div id="tab-new-meeting" class="tab-panel hidden">
+        <div class="card">
+          <h3>Create Meeting &amp; Auto-Generate Redacted Minutes</h3>
+          <form id="meeting-form" class="stack">
+            <div class="grid-2">
+              <label>Title <input id="m-title" required placeholder="Q2 Budget Review" /></label>
+              <label>Date <input id="m-date" type="date" value="2026-02-01" /></label>
+              <label>Venue <input id="m-venue" value="Boardroom A" /></label>
+              <label>Next Meeting <input id="m-next" type="date" value="2026-03-01" /></label>
+              <label>Attendees (comma separated) <input id="m-attendees" placeholder="Amara, David, Maya" /></label>
+              <label>Apologies (comma separated) <input id="m-apologies" placeholder="Lucas" /></label>
+            </div>
+            <label>
+              Diarized Transcript (one line per turn: <code>Speaker | MM:SS | Text</code>)
+              <textarea id="m-transcript" rows="6" placeholder="Speaker 1 | 00:00 | We agreed the contract budget is $300k and will cut 5 staff in Q2."></textarea>
+            </label>
+            <button type="submit" class="btn primary">Create &amp; Generate Minutes</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- Tab: Audit Log -->
+      <div id="tab-audit" class="tab-panel hidden">
+        <div class="card">
+          <h3>Audit Trail (Admin Only)</h3>
+          <div id="audit-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
