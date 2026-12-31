@@ -1,7 +1,6 @@
-import { encryptText, decryptText, newId } from './crypto.js';
+import { encryptText, decryptText, blindIndex, newId } from './crypto.js';
 
 /**
- * Built-in sensitive entity detectors inspired by Microsoft Presidio / pii-protect.
  * Lower sensitivity_level number = higher secrecy:
  *   1 = Admin / CEO / Board only
  *   2 = Manager / HOD and above
@@ -18,25 +17,29 @@ const ENTITY_PATTERNS = [
     type: 'SALARY',
     sensitivityLevel: 1,
     mask: '[REDACTED - LEVEL 1+]',
-    regex: /\b(?:salary|salaries|compensation|bonus|payroll)\b[^.;\n]{0,40}\$?\d[\d,.]*k?\b|\b\$\d{2,3}(?:,\d{3})+\b/gi,
+    regex:
+      /\b(?:salary|salaries|compensation|bonus|payroll)\b[^.;\n]{0,40}?(?:[$£€₵]|\b(?:GHS|USD|EUR|GBP)\s*)\d[\d,.]*(?:k|m|b)?\b|\b(?:salary|salaries|compensation|bonus|payroll)\b[^.;\n]{0,40}?\b\d[\d,.]*(?:k|m|b)?\b|\b(?:[$£€₵]|\b(?:GHS|USD|EUR|GBP)\s*)\d[\d,.]*(?:k|m|b)?\s+(?:salary|compensation|bonus|payroll)\b/gi,
   },
   {
     type: 'STAFF_ACTION',
     sensitivityLevel: 1,
     mask: '[REDACTED]',
-    regex: /\b(?:cut|lay\s*off|terminate|fire)\s+\d+\s+(?:staff|employees|people|headcount)\b/gi,
+    regex:
+      /\b(?:cut|lay\s*off|laying\s+off|terminate|fire|let\s+go)\s+\d+\s+(?:staff|employees|people|engineers|workers|headcount)\b|\breduce\s+headcount(?:\s+by\s+\d+)?\b|\bredundancies\b/gi,
   },
   {
     type: 'CONTRACT_AMOUNT',
-    sensitivityLevel: 2,
+    sensitivityLevel: 1, // Financial secrets hidden from Managers too per README hierarchy
     mask: '[REDACTED]',
-    regex: /\b(?:budget|contract|settlement|deal|retainer)\s+(?:is|of|worth|at)?\s*\$?\d[\d,.]*(?:k|m|b|million|billion)?\b/gi,
+    regex:
+      /\b(?:budget|contract|settlement|deal|retainer)\s*(?::|=|\b(?:is|of|worth|at)\b)?\s*(?:[$£€₵]|\b(?:GHS|USD|EUR|GBP)\s*)?\d[\d,.]*(?:k|m|b|million|billion)?\b/gi,
   },
   {
     type: 'LEGAL_ISSUE',
     sensitivityLevel: 1,
     mask: '[REDACTED - CONFIDENTIAL]',
-    regex: /\b(?:lawsuit|litigation|subpoena|nda breach|legal dispute|regulatory investigation)\b[^.;\n]{0,40}/gi,
+    regex:
+      /\b(?:lawsuit|litigation|subpoena|nda breach|legal dispute|regulatory investigation)\b[^.;\n]{0,240}/gi,
   },
   {
     type: 'EMAIL',
@@ -48,13 +51,18 @@ const ENTITY_PATTERNS = [
     type: 'PHONE',
     sensitivityLevel: 3,
     mask: '[HIDDEN - LEVEL 3+]',
-    regex: /\b(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}\b/g,
+    regex:
+      /\+\d{1,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}\b|\b\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/g,
   },
 ];
 
+export function redactionFingerprint(fieldPath, originalText) {
+  return blindIndex(`${fieldPath}::${originalText}`);
+}
+
 /**
  * Detect sensitive spans in a single string.
- * Returns non-overlapping matches sorted from start to end.
+ * Returns non-overlapping matches sorted start -> end (most restrictive wins ties).
  */
 export function detectSensitiveEntities(text) {
   const input = String(text || '');
@@ -75,7 +83,12 @@ export function detectSensitiveEntities(text) {
     }
   }
 
-  candidates.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  candidates.sort(
+    (a, b) =>
+      a.start - b.start ||
+      a.sensitivityLevel - b.sensitivityLevel ||
+      (b.end - b.start) - (a.end - a.start)
+  );
 
   const nonOverlapping = [];
   let cursor = 0;
@@ -88,9 +101,6 @@ export function detectSensitiveEntities(text) {
   return nonOverlapping;
 }
 
-/**
- * Create a redaction record with AES-256-GCM encrypted original_text.
- */
 export function createRedactionRecord({
   minuteId,
   entityType,
@@ -106,6 +116,7 @@ export function createRedactionRecord({
     minute_id: minuteId,
     entity_type: entityType,
     original_text_enc: encryptText(originalText),
+    original_text_hmac: redactionFingerprint(fieldPath, originalText),
     masked_text: maskedText || '[REDACTED - CONFIDENTIAL]',
     field_path: fieldPath,
     sensitivity_level: Number(sensitivityLevel),
@@ -120,7 +131,7 @@ export function revealRedaction(redactionRecord) {
 }
 
 /**
- * Scan structured minutes object fields and return auto-detected redaction records.
+ * Scan structured minutes fields consistently (including metadata and all action_item fields).
  */
 export function scanMinutesForRedactions({ minuteId, content, createdBy = null }) {
   const redactions = [];
@@ -129,9 +140,9 @@ export function scanMinutesForRedactions({ minuteId, content, createdBy = null }
   const scanString = (text, fieldPath) => {
     const hits = detectSensitiveEntities(text);
     for (const hit of hits) {
-      const key = `${fieldPath}::${hit.originalText}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const fp = redactionFingerprint(fieldPath, hit.originalText);
+      if (seen.has(fp)) continue;
+      seen.add(fp);
       redactions.push(
         createRedactionRecord({
           minuteId,
@@ -162,6 +173,10 @@ export function scanMinutesForRedactions({ minuteId, content, createdBy = null }
     });
   };
 
+  if (typeof content.title === 'string') scanString(content.title, 'title');
+  if (typeof content.venue === 'string') scanString(content.venue, 'venue');
+  scanArray(content.attendees, 'attendees');
+  scanArray(content.apologies, 'apologies');
   if (typeof content.summary === 'string') scanString(content.summary, 'summary');
   scanArray(content.agenda_items, 'agenda_items');
   scanArray(content.discussions, 'discussions');
@@ -172,37 +187,86 @@ export function scanMinutesForRedactions({ minuteId, content, createdBy = null }
 }
 
 /**
- * Apply redactions to a single string based on viewer permissions.
- * `allowedIds` is a Set of redaction IDs the viewer can see unredacted.
- * Returns { text, applied: [...] } so the UI can show inline disclosure buttons.
+ * Apply redactions using span merging where denied spans always win over
+ * overlapping allowed spans and lower sensitivity_level numbers win mask labels.
  */
 export function applyRedactionsToText(text, fieldRedactions, allowedIds) {
-  let output = String(text || '');
-  const applied = [];
+  const input = String(text || '');
+  if (!input || fieldRedactions.length === 0) {
+    return { text: input, applied: [] };
+  }
 
+  const allMatches = [];
   for (const r of fieldRedactions) {
     const original = revealRedaction(r);
-    if (!original || !output.includes(original)) continue;
+    if (!original) continue;
+    let idx = input.indexOf(original);
+    while (idx !== -1) {
+      allMatches.push({
+        start: idx,
+        end: idx + original.length,
+        r,
+        denied: !allowedIds.has(r.id),
+      });
+      idx = input.indexOf(original, idx + 1);
+    }
+  }
 
-    if (allowedIds.has(r.id)) {
-      applied.push({
-        id: r.id,
-        entity_type: r.entity_type,
-        sensitivity_level: r.sensitivity_level,
-        redacted: false,
-        masked_text: r.masked_text,
+  if (allMatches.length === 0) {
+    return { text: input, applied: [] };
+  }
+
+  const deniedMatches = allMatches
+    .filter((m) => m.denied)
+    .sort(
+      (a, b) =>
+        a.start - b.start ||
+        a.r.sensitivity_level - b.r.sensitivity_level ||
+        (b.end - b.start) - (a.end - a.start)
+    );
+
+  const mergedDenied = [];
+  for (const m of deniedMatches) {
+    const prev = mergedDenied[mergedDenied.length - 1];
+    if (!prev || m.start >= prev.end) {
+      mergedDenied.push({
+        start: m.start,
+        end: m.end,
+        mask: m.r.masked_text,
+        sensitivityLevel: m.r.sensitivity_level,
       });
     } else {
-      output = output.split(original).join(r.masked_text);
-      applied.push({
-        id: r.id,
-        entity_type: r.entity_type,
-        sensitivity_level: r.sensitivity_level,
-        redacted: true,
-        masked_text: r.masked_text,
+      prev.end = Math.max(prev.end, m.end);
+      if (m.r.sensitivity_level < prev.sensitivityLevel) {
+        prev.sensitivityLevel = m.r.sensitivity_level;
+        prev.mask = m.r.masked_text;
+      }
+    }
+  }
+
+  let output = '';
+  let cursor = 0;
+  for (const span of mergedDenied) {
+    output += input.slice(cursor, span.start) + span.mask;
+    cursor = span.end;
+  }
+  output += input.slice(cursor);
+
+  const appliedMap = new Map();
+  for (const m of allMatches) {
+    const overlapsDenied = mergedDenied.some((d) => m.start < d.end && m.end > d.start);
+    const isRedacted = m.denied || overlapsDenied;
+    const prev = appliedMap.get(m.r.id);
+    if (!prev || (isRedacted && !prev.redacted)) {
+      appliedMap.set(m.r.id, {
+        id: m.r.id,
+        entity_type: m.r.entity_type,
+        sensitivity_level: m.r.sensitivity_level,
+        redacted: isRedacted,
+        masked_text: m.r.masked_text,
       });
     }
   }
 
-  return { text: output, applied };
+  return { text: output, applied: Array.from(appliedMap.values()) };
 }

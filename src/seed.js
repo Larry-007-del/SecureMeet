@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { JsonStore } from './store.js';
 import { SecureMeetService } from './service.js';
 import { ROLE_LEVELS } from './roles.js';
@@ -85,7 +86,7 @@ export function seedDemoData(store) {
   return service;
 }
 
-if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/')}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const store = new JsonStore();
   seedDemoData(store);
   console.log('Seeded SecureMeet demo data successfully.');

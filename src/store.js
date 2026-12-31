@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-export const DEFAULT_DB_PATH = path.resolve(process.cwd(), 'data', 'securemeet.json');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_DB_PATH = path.resolve(__dirname, '..', 'data', 'securemeet.json');
 
 export function emptyState() {
   return {
@@ -13,12 +16,13 @@ export function emptyState() {
     redactions: [],
     disclosure_requests: [],
     audit_logs: [],
+    revoked_tokens: [],
   };
 }
 
 /**
- * Lightweight atomic JSON store matching the PostgreSQL schema in db/schema.sql.
- * Can be swapped for a pg client adapter without changing service logic.
+ * Atomic JSON store matching db/schema.sql.
+ * Uses unique temp files and 0600 permissions to reduce write races and exposure.
  */
 export class JsonStore {
   constructor(filePath = DEFAULT_DB_PATH) {
@@ -38,9 +42,12 @@ export class JsonStore {
 
   save() {
     const dir = path.dirname(this.filePath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tempPath = `${this.filePath}.tmp`;
-    fs.writeFileSync(tempPath, JSON.stringify(this.state, null, 2), 'utf8');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tempPath = `${this.filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tempPath, JSON.stringify(this.state, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
     fs.renameSync(tempPath, this.filePath);
   }
 

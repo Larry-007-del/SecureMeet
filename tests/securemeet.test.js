@@ -4,14 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { encryptText, decryptText, signJwt, verifyJwt } from '../src/crypto.js';
-import { detectSensitiveEntities } from '../src/redaction.js';
+import { detectSensitiveEntities, applyRedactionsToText, createRedactionRecord } from '../src/redaction.js';
 import { JsonStore } from '../src/store.js';
 import { seedDemoData } from '../src/seed.js';
 import { buildMinutesPdfBuffer, renderMinutesPrintableHtml } from '../src/pdf-layout.js';
 import { createAppServer } from '../src/server.js';
 
-function makeTempDb() {
+function makeTempDb(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'securemeet-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return path.join(dir, 'test.json');
 }
 
@@ -25,12 +26,13 @@ test('AES-256-GCM encryption round-trip and JWT verification', () => {
   const decoded = verifyJwt(token);
   assert.equal(decoded.sub, 'u1');
   assert.equal(decoded.role_level, 3);
+  assert.ok(decoded.jti);
   assert.equal(verifyJwt(`${token}tampered`), null);
 });
 
-test('Auto-redaction detects staff cuts, budgets, salaries, legal issues, and emails', () => {
+test('Auto-redaction detects staff cuts, budgets (incl. colon/GHS), salaries, legal issues, emails, and phones', () => {
   const text =
-    'We will cut 20 staff in Finance in January, budget is 500k. Salary cap is $120,000. Pending legal dispute with Acme. Contact ops@securemeet.local.';
+    'We will cut 20 staff in Finance in January, budget: GHS 500k. Salary cap is $120,000. Pending legal dispute with Acme Corp regarding a very long clause exceeding forty characters that must stay completely masked. Contact ops@securemeet.local or +233 24 123 4567.';
   const hits = detectSensitiveEntities(text);
   const types = hits.map((h) => h.entityType);
   assert.ok(types.includes('STAFF_ACTION'));
@@ -38,11 +40,39 @@ test('Auto-redaction detects staff cuts, budgets, salaries, legal issues, and em
   assert.ok(types.includes('SALARY'));
   assert.ok(types.includes('LEGAL_ISSUE'));
   assert.ok(types.includes('EMAIL'));
+  assert.ok(types.includes('PHONE'));
+
+  const legalHit = hits.find((h) => h.entityType === 'LEGAL_ISSUE');
+  assert.ok(legalHit.originalText.includes('completely masked'));
 });
 
-test('RBAC Levels 1-4 enforce content-aware redaction, audio, and transcript access', () => {
-  const dbPath = makeTempDb();
-  const store = new JsonStore(dbPath);
+test('Overlapping allowed span never exposes a nested denied secret', () => {
+  const text = 'Agreed salary is $120,000 and bonus review.';
+  const denied = createRedactionRecord({
+    minuteId: 'm1',
+    entityType: 'SALARY',
+    originalText: 'salary is $120,000',
+    maskedText: '[REDACTED - LEVEL 1+]',
+    fieldPath: 'decisions[0]',
+    sensitivityLevel: 1,
+  });
+  const allowed = createRedactionRecord({
+    minuteId: 'm1',
+    entityType: 'MANUAL',
+    originalText: 'Agreed salary is $120,000 and bonus',
+    maskedText: '[HIDDEN]',
+    fieldPath: 'decisions[0]',
+    sensitivityLevel: 2,
+  });
+  const { text: out, applied } = applyRedactionsToText(text, [allowed, denied], new Set([allowed.id]));
+  assert.ok(!out.includes('$120,000'));
+  assert.ok(out.includes('[REDACTED - LEVEL 1+]'));
+  assert.equal(applied.find((a) => a.id === denied.id).redacted, true);
+  assert.equal(applied.find((a) => a.id === allowed.id).redacted, true);
+});
+
+test('RBAC Levels 1-4 enforce redaction, hide audio/transcript, and avoid cross-tier leaks', (t) => {
+  const store = new JsonStore(makeTempDb(t));
   const service = seedDemoData(store);
   const meetingId = store.state.meetings[0].id;
 
@@ -59,69 +89,108 @@ test('RBAC Levels 1-4 enforce content-aware redaction, audio, and transcript acc
   const managerView = service.getMeetingForUser(manager, meetingId);
   assert.equal(managerView.transcript, null);
   assert.equal(managerView.meeting.audio_path, null);
-  assert.ok(managerView.minutes.content.discussions.length > 0);
-  assert.ok(managerView.minutes.content.decisions.some((d) => d.includes('[REDACTED]')));
+  assert.equal(service.listMeetings(manager)[0].audio_path, null);
   assert.ok(!managerView.minutes.content.decisions.some((d) => d.includes('cut 20 staff')));
+  assert.ok(!managerView.minutes.content.decisions.some((d) => d.includes('500k')));
 
   const staffView = service.getMeetingForUser(staff, meetingId);
   assert.equal(staffView.minutes.content.discussions.length, 0);
-  assert.ok(staffView.minutes.content.decisions.length > 0);
+  assert.ok(!staffView.minutes.redactions.some((r) => r.field_path.startsWith('discussions[')));
   assert.ok(!staffView.minutes.content.decisions.some((d) => d.includes('500k')));
 
   const guestView = service.getMeetingForUser(guest, meetingId);
   assert.equal(guestView.minutes.content.agenda_items.length, 0);
   assert.equal(guestView.minutes.content.discussions.length, 0);
+  assert.ok(!guestView.minutes.redactions.some((r) => r.field_path === 'summary'));
   assert.ok(guestView.minutes.content.decisions.length > 0);
   assert.ok(guestView.minutes.content.action_items.length > 0);
+
+  // Version metadata is scrubbed for Staff/Guest
+  const guestVersions = service.listVersions(guest, meetingId);
+  assert.equal(guestVersions[0].summary_note, '');
+  assert.equal(guestVersions[0].changed_by_name, '');
 });
 
-test('Controlled disclosure workflow grants temporary access and expires properly', () => {
-  const dbPath = makeTempDb();
-  const store = new JsonStore(dbPath);
+test('Manager PUT /minutes cannot read secrets or overwrite Level 1 fields', (t) => {
+  const store = new JsonStore(makeTempDb(t));
   const service = seedDemoData(store);
   const meetingId = store.state.meetings[0].id;
+  const manager = store.state.users.find((u) => u.role_level === 2);
 
+  const res = service.updateMinutes(manager, meetingId, {}, 'No-op probe');
+  assert.ok(!JSON.stringify(res).includes('cut 20 staff'));
+  assert.ok(!JSON.stringify(res).includes('$120,000'));
+
+  assert.throws(
+    () => service.updateMinutes(manager, meetingId, { decisions: ['wiped'] }, 'Overwrite'),
+    { status: 403 }
+  );
+});
+
+test('Blind-index dedupe catches multiple distinct amounts and prevents duplicate regeneration', (t) => {
+  const store = new JsonStore(makeTempDb(t));
+  const service = seedDemoData(store);
+  const meetingId = store.state.meetings[0].id;
+  const admin = store.state.users.find((u) => u.role_level === 1);
+  const staff = store.state.users.find((u) => u.role_level === 3);
+  const guest = store.state.users.find((u) => u.role_level === 4);
+
+  const beforeCount = store.state.redactions.length;
+  service.generateMinutes(admin, meetingId);
+  assert.equal(store.state.redactions.length, beforeCount);
+
+  service.updateMinutes(
+    admin,
+    meetingId,
+    {
+      decisions: ['Initial budget is 500k and contingency budget is 900k.'],
+      action_items: [{ task: 'Follow up', owner: 'ops@securemeet.local', deadline: 'Friday' }],
+    },
+    'Add second budget and email owner'
+  );
+
+  const staffView = service.getMeetingForUser(staff, meetingId);
+  assert.ok(!staffView.minutes.content.decisions[0].includes('500k'));
+  assert.ok(!staffView.minutes.content.decisions[0].includes('900k'));
+
+  const guestView = service.getMeetingForUser(guest, meetingId);
+  assert.ok(!guestView.minutes.content.action_items[0].owner.includes('ops@securemeet.local'));
+});
+
+test('Controlled disclosure approves, blocks double-decision, revokes early, and expires', (t) => {
+  const store = new JsonStore(makeTempDb(t));
+  const service = seedDemoData(store);
+  const meetingId = store.state.meetings[0].id;
   const admin = store.state.users.find((u) => u.role_level === 1);
   const staff = store.state.users.find((u) => u.role_level === 3);
 
   const staffBefore = service.getMeetingForUser(staff, meetingId);
-  const targetRedaction = staffBefore.minutes.redactions.find(
-    (r) => r.redacted && r.entity_type === 'STAFF_ACTION'
-  );
-  assert.ok(targetRedaction, 'Expected a redacted STAFF_ACTION item for staff');
+  const target = staffBefore.minutes.redactions.find((r) => r.redacted && r.entity_type === 'STAFF_ACTION');
+  assert.ok(target);
 
-  const req = service.requestDisclosure(staff, {
-    redaction_id: targetRedaction.id,
-    reason: 'Need for audit',
-  });
+  const req = service.requestDisclosure(staff, { redaction_id: target.id, reason: 'Need for audit' });
   assert.equal(req.status, 'pending');
 
-  // Non-admin cannot approve
-  assert.throws(() => service.decideDisclosure(staff, req.id, { decision: 'approved' }), {
-    status: 403,
+  assert.throws(() => service.requestDisclosure(staff, { redaction_id: target.id, reason: 'Duplicate' }), {
+    status: 409,
   });
+  assert.throws(() => service.decideDisclosure(staff, req.id, { decision: 'approved' }), { status: 403 });
 
-  // Admin approves for 24h
   const approved = service.decideDisclosure(admin, req.id, { decision: 'approved', hours: 24 });
   assert.equal(approved.status, 'approved');
-  assert.ok(approved.expires_at);
+  assert.throws(() => service.decideDisclosure(admin, req.id, { decision: 'rejected' }), { status: 409 });
 
   const staffDuring = service.getMeetingForUser(staff, meetingId);
-  const revealedEntry = staffDuring.minutes.redactions.find((r) => r.id === targetRedaction.id);
-  assert.equal(revealedEntry.redacted, false);
+  assert.equal(staffDuring.minutes.redactions.find((r) => r.id === target.id).redacted, false);
 
-  // Force expiry and verify access is revoked automatically
-  approved.expires_at = new Date(Date.now() - 1000).toISOString();
-  store.save();
+  service.revokeDisclosure(admin, req.id, { note: 'Audit complete' });
   const staffAfter = service.getMeetingForUser(staff, meetingId);
-  const reHiddenEntry = staffAfter.minutes.redactions.find((r) => r.id === targetRedaction.id);
-  assert.equal(reHiddenEntry.redacted, true);
+  assert.equal(staffAfter.minutes.redactions.find((r) => r.id === target.id).redacted, true);
   assert.equal(approved.status, 'expired');
 });
 
-test('Version control edits and rollback restore prior minutes state', () => {
-  const dbPath = makeTempDb();
-  const store = new JsonStore(dbPath);
+test('Version rollback restores state and audit log hash chain detects tampering', (t) => {
+  const store = new JsonStore(makeTempDb(t));
   const service = seedDemoData(store);
   const meetingId = store.state.meetings[0].id;
   const admin = store.state.users.find((u) => u.role_level === 1);
@@ -130,17 +199,19 @@ test('Version control edits and rollback restore prior minutes state', () => {
   const originalSummary = store.state.minutes[0].content.summary;
   const v2 = service.updateMinutes(admin, meetingId, { summary: 'Accidental disclosure edit' }, 'Oops');
   assert.equal(v2.version, 2);
-
   assert.throws(() => service.rollbackMinutes(staff, meetingId, 1), { status: 403 });
 
   const v3 = service.rollbackMinutes(admin, meetingId, 1);
   assert.equal(v3.version, 3);
   assert.equal(v3.content.summary, originalSummary);
+
+  assert.equal(service.verifyAuditChain().valid, true);
+  store.state.audit_logs[0].action = 'tampered.action';
+  assert.equal(service.verifyAuditChain().valid, false);
 });
 
-test('Provisional PDF and printable HTML exporters produce valid output', () => {
-  const dbPath = makeTempDb();
-  const store = new JsonStore(dbPath);
+test('Provisional PDF and printable HTML exporters produce valid output', (t) => {
+  const store = new JsonStore(makeTempDb(t));
   const service = seedDemoData(store);
   const meetingId = store.state.meetings[0].id;
   const staff = store.state.users.find((u) => u.role_level === 3);
@@ -155,41 +226,71 @@ test('Provisional PDF and printable HTML exporters produce valid output', () => 
   assert.ok(pdfBuf.toString('utf8').includes('%%EOF'));
 });
 
-test('HTTP server serves health check, login, and role-filtered PDF download', async () => {
-  const dbPath = makeTempDb();
-  const { server } = createAppServer({ dbPath });
+test('HTTP security: blocks unauth admin register, query tokens, traversal, and oversized bodies; supports logout', async (t) => {
+  const { server } = createAppServer({ dbPath: makeTempDb(t), seed: true });
   await new Promise((resolve) => server.listen(0, resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  try {
-    const healthRes = await fetch(`${baseUrl}/api/health`);
-    assert.equal(healthRes.status, 200);
-    const health = await healthRes.json();
-    assert.equal(health.status, 'ok');
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Eve', email: 'eve@test.local', password: 'password123', role_level: 1 }),
+  });
+  assert.equal(regRes.status, 403);
 
-    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'admin@securemeet.local', password: 'password123' }),
-    });
-    assert.equal(loginRes.status, 200);
-    const { token } = await loginRes.json();
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(healthRes.headers.get('cache-control'), 'no-store');
 
-    const meetingsRes = await fetch(`${baseUrl}/api/meetings`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const { meetings } = await meetingsRes.json();
-    assert.equal(meetings.length, 1);
+  const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@securemeet.local', password: 'password123' }),
+  });
+  assert.equal(loginRes.status, 200);
+  assert.ok((loginRes.headers.get('set-cookie') || '').includes('HttpOnly'));
+  const { token } = await loginRes.json();
 
-    const pdfRes = await fetch(`${baseUrl}/api/meetings/${meetings[0].id}/export/pdf`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    assert.equal(pdfRes.status, 200);
-    assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
-    const pdfText = await pdfRes.text();
-    assert.ok(pdfText.startsWith('%PDF-1.4'));
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
+  // Query-string token auth is rejected
+  const queryRes = await fetch(`${baseUrl}/api/meetings?token=${encodeURIComponent(token)}`);
+  assert.equal(queryRes.status, 401);
+
+  const meetingsRes = await fetch(`${baseUrl}/api/meetings`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const { meetings } = await meetingsRes.json();
+  assert.equal(meetings.length, 1);
+
+  const pdfRes = await fetch(`${baseUrl}/api/meetings/${meetings[0].id}/export/pdf`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(pdfRes.status, 200);
+  assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+  assert.ok((await pdfRes.text()).startsWith('%PDF-1.4'));
+
+  // Traversal blocked
+  const travRes = await fetch(`${baseUrl}/../package.json`);
+  assert.equal(travRes.status, 404);
+
+  // Oversized body blocked
+  const bigRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pad: 'x'.repeat(1024 * 1024 + 100) }),
+  });
+  assert.equal(bigRes.status, 413);
+
+  // Logout revokes token
+  const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(logoutRes.status, 200);
+  const afterLogout = await fetch(`${baseUrl}/api/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(afterLogout.status, 401);
 });

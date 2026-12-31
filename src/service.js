@@ -1,4 +1,4 @@
-import { newId, hashPassword, verifyPassword, signJwt, verifyJwt } from './crypto.js';
+import { newId, hashPassword, verifyPassword, signJwt, verifyJwt, sha256Hex } from './crypto.js';
 import {
   ROLE_LEVELS,
   getRoleName,
@@ -14,6 +14,8 @@ import {
   createRedactionRecord,
   scanMinutesForRedactions,
   applyRedactionsToText,
+  revealRedaction,
+  redactionFingerprint,
 } from './redaction.js';
 import { generateMinutesFromTranscript, diffMinutes } from './minutes.js';
 
@@ -24,10 +26,64 @@ export class HttpError extends Error {
   }
 }
 
+const VALID_FIELD_PATH =
+  /^(\*|title|venue|summary|(attendees|apologies|agenda_items|discussions|decisions)\[\d+\]|action_items\[\d+\]\.(task|owner|deadline))$/;
+
 function publicUser(user) {
   if (!user) return null;
   const { password_hash, ...rest } = user;
   return rest;
+}
+
+function isFieldVisibleToRole(roleLevel, fieldPath) {
+  if (fieldPath === '*') return true;
+  if (fieldPath.startsWith('discussions[')) return roleLevel <= ROLE_LEVELS.MANAGER;
+  if (fieldPath === 'summary' || fieldPath.startsWith('agenda_items[')) {
+    return roleLevel <= ROLE_LEVELS.STAFF;
+  }
+  return true;
+}
+
+function fieldPathBelongsToKey(fieldPath, key) {
+  return (
+    fieldPath === '*' ||
+    fieldPath === key ||
+    fieldPath.startsWith(`${key}[`) ||
+    fieldPath.startsWith(`${key}.`)
+  );
+}
+
+function readFieldAtPath(content, fieldPath) {
+  if (!content) return null;
+  if (['title', 'venue', 'summary'].includes(fieldPath)) {
+    return typeof content[fieldPath] === 'string' ? content[fieldPath] : null;
+  }
+  const arrMatch = fieldPath.match(/^(attendees|apologies|agenda_items|discussions|decisions)\[(\d+)\]$/);
+  if (arrMatch) {
+    const val = content[arrMatch[1]]?.[Number(arrMatch[2])];
+    return typeof val === 'string' ? val : null;
+  }
+  const actionMatch = fieldPath.match(/^action_items\[(\d+)\]\.(task|owner|deadline)$/);
+  if (actionMatch) {
+    const val = content.action_items?.[Number(actionMatch[1])]?.[actionMatch[2]];
+    return typeof val === 'string' ? val : null;
+  }
+  return null;
+}
+
+function computeAuditHash(entry) {
+  return sha256Hex(
+    JSON.stringify({
+      id: entry.id,
+      prev_hash: entry.prev_hash,
+      actor_id: entry.actor_id,
+      action: entry.action,
+      resource_type: entry.resource_type,
+      resource_id: entry.resource_id,
+      metadata: entry.metadata,
+      created_at: entry.created_at,
+    })
+  );
 }
 
 export class SecureMeetService {
@@ -35,10 +91,12 @@ export class SecureMeetService {
     this.store = store;
   }
 
-  // ---- Audit ----
+  // ---- Audit (hash-chained) ----
   logAudit({ actor, action, resourceType, resourceId = null, metadata = {} }) {
+    const prevHash = this.store.state.audit_logs[0]?.entry_hash || 'GENESIS';
     const entry = {
       id: newId(),
+      prev_hash: prevHash,
       actor_id: actor?.id || null,
       actor_name: actor?.name || 'System',
       action,
@@ -47,9 +105,23 @@ export class SecureMeetService {
       metadata,
       created_at: new Date().toISOString(),
     };
+    entry.entry_hash = computeAuditHash(entry);
     this.store.state.audit_logs.unshift(entry);
     this.store.save();
     return entry;
+  }
+
+  verifyAuditChain() {
+    const logs = this.store.state.audit_logs;
+    for (let i = 0; i < logs.length; i++) {
+      const entry = logs[i];
+      const expectedPrev = i + 1 < logs.length ? logs[i + 1].entry_hash : 'GENESIS';
+      if (entry.prev_hash !== expectedPrev) return { valid: false, brokenAtId: entry.id };
+      if (entry.entry_hash !== computeAuditHash(entry)) {
+        return { valid: false, brokenAtId: entry.id };
+      }
+    }
+    return { valid: true, count: logs.length };
   }
 
   listAuditLogs(actor, limit = 100) {
@@ -60,10 +132,13 @@ export class SecureMeetService {
   }
 
   // ---- Auth ----
-  createUser({ name, email, password, roleLevel = ROLE_LEVELS.STAFF, department = 'General' }) {
+  createUser({ name, email, password, roleLevel = ROLE_LEVELS.STAFF, department = 'General' }, actor = null) {
     const normalizedEmail = String(email || '').trim().toLowerCase();
     if (!name || !normalizedEmail || !password) {
       throw new HttpError(400, 'Name, email, and password are required.');
+    }
+    if (String(password).length < 8) {
+      throw new HttpError(400, 'Password must be at least 8 characters long.');
     }
     const existing = this.store.state.users.find((u) => u.email === normalizedEmail);
     if (existing) {
@@ -85,7 +160,42 @@ export class SecureMeetService {
     };
     this.store.state.users.push(user);
     this.store.save();
+    this.logAudit({
+      actor,
+      action: 'user.create',
+      resourceType: 'user',
+      resourceId: user.id,
+      metadata: { role_level: user.role_level, email: user.email },
+    });
     return publicUser(user);
+  }
+
+  registerUser(actor, payload) {
+    if (actor && actor.role_level === ROLE_LEVELS.ADMIN) {
+      return this.createUser(
+        {
+          name: payload.name,
+          email: payload.email,
+          password: payload.password,
+          roleLevel: payload.role_level ?? ROLE_LEVELS.GUEST,
+          department: payload.department,
+        },
+        actor
+      );
+    }
+    if (process.env.SECUREMEET_ALLOW_PUBLIC_REGISTER === 'true') {
+      return this.createUser(
+        {
+          name: payload.name,
+          email: payload.email,
+          password: payload.password,
+          roleLevel: ROLE_LEVELS.GUEST, // Always lowest privilege on self-registration
+          department: payload.department,
+        },
+        null
+      );
+    }
+    throw new HttpError(403, 'Only Admin / CEO / Board can register accounts.');
   }
 
   login({ email, password }) {
@@ -99,9 +209,27 @@ export class SecureMeetService {
     return { token, user: publicUser(user) };
   }
 
+  logout(actor, token) {
+    const payload = verifyJwt(token);
+    if (payload?.jti) {
+      const now = Math.floor(Date.now() / 1000);
+      this.store.state.revoked_tokens = this.store.state.revoked_tokens.filter((t) => t.exp > now);
+      if (!this.store.state.revoked_tokens.some((t) => t.jti === payload.jti)) {
+        this.store.state.revoked_tokens.push({ jti: payload.jti, exp: payload.exp });
+      }
+      this.store.save();
+    }
+    if (actor) {
+      this.logAudit({ actor, action: 'user.logout', resourceType: 'user', resourceId: actor.id });
+    }
+  }
+
   authenticate(token) {
     const payload = verifyJwt(token);
     if (!payload) return null;
+    if (payload.jti && this.store.state.revoked_tokens.some((t) => t.jti === payload.jti)) {
+      return null;
+    }
     return this.store.state.users.find((u) => u.id === payload.sub) || null;
   }
 
@@ -110,6 +238,25 @@ export class SecureMeetService {
       throw new HttpError(403, 'Insufficient clearance to list users.');
     }
     return this.store.state.users.map(publicUser);
+  }
+
+  // ---- Redaction Dedupe Helper ----
+  addRedactionsDeduped(minuteId, candidates) {
+    const existingFingerprints = new Set(
+      this.store.state.redactions
+        .filter((r) => r.minute_id === minuteId)
+        .map((r) => r.original_text_hmac || redactionFingerprint(r.field_path, revealRedaction(r)))
+    );
+
+    let added = 0;
+    for (const r of candidates) {
+      const fp = r.original_text_hmac || redactionFingerprint(r.field_path, revealRedaction(r));
+      if (existingFingerprints.has(fp)) continue;
+      existingFingerprints.add(fp);
+      this.store.state.redactions.push(r);
+      added += 1;
+    }
+    return added;
   }
 
   // ---- Meetings & Transcripts ----
@@ -165,17 +312,26 @@ export class SecureMeetService {
     return meeting;
   }
 
-  listMeetings() {
+  listMeetings(actor) {
     return this.store.state.meetings.map((m) => {
       const minutes = this.store.state.minutes.find((mn) => mn.meeting_id === m.id);
-      const redactionCount = minutes
-        ? this.store.state.redactions.filter((r) => r.minute_id === minutes.id).length
+      const visibleRedactionCount = minutes
+        ? this.store.state.redactions.filter(
+            (r) =>
+              r.minute_id === minutes.id &&
+              (!actor || isFieldVisibleToRole(actor.role_level, r.field_path))
+          ).length
         : 0;
       return {
-        ...m,
+        id: m.id,
+        title: m.title,
+        meeting_date: m.meeting_date,
+        venue: m.venue,
+        status: m.status,
+        audio_path: actor && canViewAudio(actor.role_level) ? m.audio_path : null,
         has_minutes: Boolean(minutes),
         current_version: minutes ? minutes.version : 0,
-        redaction_count: redactionCount,
+        redaction_count: visibleRedactionCount,
       };
     });
   }
@@ -235,15 +391,12 @@ export class SecureMeetService {
       });
     }
 
-    // Auto-run redaction scanner
     const autoRedactions = scanMinutesForRedactions({
       minuteId: minutes.id,
       content,
       createdBy: actor.id,
     });
-    for (const r of autoRedactions) {
-      this.store.state.redactions.push(r);
-    }
+    const addedCount = this.addRedactionsDeduped(minutes.id, autoRedactions);
 
     meeting.status = 'summarized';
     meeting.updated_at = now;
@@ -257,67 +410,107 @@ export class SecureMeetService {
       metadata: {
         meeting_id: meetingId,
         version: minutes.version,
-        auto_redactions_created: autoRedactions.length,
+        auto_redactions_created: addedCount,
       },
     });
     return minutes;
   }
 
-  updateMinutes(actor, meetingId, newContent, summaryNote = 'Edited minutes') {
+  updateMinutes(actor, meetingId, newContent = {}, summaryNote = 'Edited minutes') {
     if (!canEditMinutes(actor.role_level)) {
       throw new HttpError(403, 'Only Admin or Manager can edit minutes.');
     }
     const minutes = this.store.state.minutes.find((mn) => mn.meeting_id === meetingId);
     if (!minutes) throw new HttpError(404, 'Minutes not found for this meeting.');
 
-    const merged = { ...minutes.content, ...newContent };
-    const diff = diffMinutes(minutes.content, merged);
-    const now = new Date().toISOString();
+    const patch = newContent && typeof newContent === 'object' ? newContent : {};
+    const patchKeys = Object.keys(patch);
 
-    minutes.version += 1;
-    minutes.content = merged;
-    minutes.updated_at = now;
-
-    const versionRecord = {
-      id: newId(),
-      minute_id: minutes.id,
-      version: minutes.version,
-      content: structuredClone(merged),
-      summary_note: summaryNote,
-      diff,
-      changed_by: actor.id,
-      changed_by_name: actor.name,
-      created_at: now,
-    };
-    this.store.state.minutes_versions.push(versionRecord);
-
-    // Re-scan newly added content for sensitive entities
-    const newRedactions = scanMinutesForRedactions({
-      minuteId: minutes.id,
-      content: merged,
-      createdBy: actor.id,
-    });
-    const existingKeys = new Set(
-      this.store.state.redactions
-        .filter((r) => r.minute_id === minutes.id)
-        .map((r) => `${r.field_path}::${r.entity_type}::${r.masked_text}`)
-    );
-    for (const r of newRedactions) {
-      const k = `${r.field_path}::${r.entity_type}::${r.masked_text}`;
-      if (!existingKeys.has(k)) {
-        this.store.state.redactions.push(r);
+    // Prevent Managers from overwriting any section containing redactions above their clearance
+    if (actor.role_level > ROLE_LEVELS.ADMIN && patchKeys.length > 0) {
+      const allowedIds = this.getAllowedRedactionIds(actor, minutes.id);
+      const minuteRedactions = this.store.state.redactions.filter((r) => r.minute_id === minutes.id);
+      for (const key of patchKeys) {
+        const blocksEdit = minuteRedactions.some(
+          (r) => !allowedIds.has(r.id) && fieldPathBelongsToKey(r.field_path, key)
+        );
+        if (blocksEdit) {
+          throw new HttpError(
+            403,
+            `Cannot edit "${key}" because it contains redactions above your clearance.`
+          );
+        }
       }
     }
 
-    this.store.save();
-    this.logAudit({
-      actor,
-      action: 'minutes.edit',
-      resourceType: 'minutes',
-      resourceId: minutes.id,
-      metadata: { version: minutes.version, changed_fields: diff.changedFields, note: summaryNote },
-    });
-    return versionRecord;
+    const merged = { ...minutes.content, ...patch };
+    const diff = diffMinutes(minutes.content, merged);
+    const now = new Date().toISOString();
+
+    let versionRecord;
+    if (diff.changedFields.length === 0) {
+      versionRecord = this.store.state.minutes_versions.find(
+        (v) => v.minute_id === minutes.id && v.version === minutes.version
+      ) || {
+        id: newId(),
+        minute_id: minutes.id,
+        version: minutes.version,
+        summary_note: summaryNote,
+        diff,
+        changed_by: actor.id,
+        changed_by_name: actor.name,
+        created_at: minutes.updated_at,
+      };
+    } else {
+      minutes.version += 1;
+      minutes.content = merged;
+      minutes.updated_at = now;
+
+      versionRecord = {
+        id: newId(),
+        minute_id: minutes.id,
+        version: minutes.version,
+        content: structuredClone(merged),
+        summary_note: summaryNote,
+        diff,
+        changed_by: actor.id,
+        changed_by_name: actor.name,
+        created_at: now,
+      };
+      this.store.state.minutes_versions.push(versionRecord);
+
+      const newRedactions = scanMinutesForRedactions({
+        minuteId: minutes.id,
+        content: merged,
+        createdBy: actor.id,
+      });
+      this.addRedactionsDeduped(minutes.id, newRedactions);
+      this.store.save();
+
+      this.logAudit({
+        actor,
+        action: 'minutes.edit',
+        resourceType: 'minutes',
+        resourceId: minutes.id,
+        metadata: { version: minutes.version, changed_fields: diff.changedFields, note: summaryNote },
+      });
+    }
+
+    // Never return raw unredacted content directly
+    const projected = this.projectMinutesForUser(actor, minutes);
+    return {
+      id: versionRecord.id,
+      minute_id: versionRecord.minute_id,
+      version: versionRecord.version,
+      summary_note: versionRecord.summary_note,
+      diff: versionRecord.diff,
+      changed_by: versionRecord.changed_by,
+      changed_by_name: versionRecord.changed_by_name,
+      created_at: versionRecord.created_at,
+      content: projected.content,
+      redactions: projected.redactions,
+      access_tier: projected.access_tier,
+    };
   }
 
   addManualRedaction(actor, meetingId, payload) {
@@ -327,22 +520,44 @@ export class SecureMeetService {
     const minutes = this.store.state.minutes.find((mn) => mn.meeting_id === meetingId);
     if (!minutes) throw new HttpError(404, 'Minutes not found.');
 
-    const { original_text, masked_text, field_path, sensitivity_level = 1, entity_type = 'MANUAL' } = payload;
+    const {
+      original_text,
+      masked_text,
+      field_path,
+      sensitivity_level = 1,
+      entity_type = 'MANUAL',
+    } = payload;
     if (!original_text || !field_path) {
       throw new HttpError(400, 'original_text and field_path are required.');
+    }
+    const level = Number(sensitivity_level);
+    if (!Number.isInteger(level) || level < 1 || level > 3) {
+      throw new HttpError(400, 'sensitivity_level must be an integer between 1 and 3.');
+    }
+    if (!VALID_FIELD_PATH.test(field_path)) {
+      throw new HttpError(400, 'Invalid field_path format.');
+    }
+    if (field_path !== '*') {
+      const targetText = readFieldAtPath(minutes.content, field_path);
+      if (targetText === null || !targetText.includes(String(original_text))) {
+        throw new HttpError(400, 'original_text was not found at the specified field_path.');
+      }
     }
 
     const record = createRedactionRecord({
       minuteId: minutes.id,
       entityType: entity_type,
       originalText: original_text,
-      maskedText: masked_text || `[REDACTED - LEVEL ${sensitivity_level}+]`,
+      maskedText: masked_text || `[REDACTED - LEVEL ${level}+]`,
       fieldPath: field_path,
-      sensitivityLevel: sensitivity_level,
+      sensitivityLevel: level,
       source: 'manual',
       createdBy: actor.id,
     });
-    this.store.state.redactions.push(record);
+    const added = this.addRedactionsDeduped(minutes.id, [record]);
+    if (!added) {
+      throw new HttpError(409, 'An identical redaction already exists for that field.');
+    }
     this.store.save();
 
     this.logAudit({
@@ -350,7 +565,7 @@ export class SecureMeetService {
       action: 'redaction.manual_create',
       resourceType: 'redaction',
       resourceId: record.id,
-      metadata: { minute_id: minutes.id, field_path, sensitivity_level },
+      metadata: { minute_id: minutes.id, field_path, sensitivity_level: level },
     });
     return {
       id: record.id,
@@ -369,8 +584,8 @@ export class SecureMeetService {
     const nowMs = Date.now();
     const minuteRedactions = this.store.state.redactions.filter((r) => r.minute_id === minuteId);
     const allowed = new Set();
+    const disclosedIds = [];
 
-    // Auto-expire elapsed approved disclosures
     let changed = false;
     for (const req of this.store.state.disclosure_requests) {
       if (req.status === 'approved' && req.expires_at && Date.parse(req.expires_at) <= nowMs) {
@@ -394,8 +609,10 @@ export class SecureMeetService {
       );
       if (activeGrant) {
         allowed.add(r.id);
+        disclosedIds.push(r.id);
       }
     }
+    allowed.disclosedIds = disclosedIds;
     return allowed;
   }
 
@@ -404,7 +621,6 @@ export class SecureMeetService {
     const redactions = this.store.state.redactions.filter((r) => r.minute_id === minutes.id);
     const allowedIds = this.getAllowedRedactionIds(user, minutes.id);
     const raw = structuredClone(minutes.content);
-
     const redactionSummary = [];
 
     const maskField = (value, fieldPath) => {
@@ -417,45 +633,42 @@ export class SecureMeetService {
       return text;
     };
 
-    const maskedSummary = maskField(raw.summary || '', 'summary');
-    const maskedAgenda = (raw.agenda_items || []).map((item, i) => maskField(item, `agenda_items[${i}]`));
-    const maskedDiscussions = (raw.discussions || []).map((item, i) => maskField(item, `discussions[${i}]`));
-    const maskedDecisions = (raw.decisions || []).map((item, i) => maskField(item, `decisions[${i}]`));
-    const maskedActions = (raw.action_items || []).map((item, i) => ({
-      ...item,
-      task: maskField(item.task || '', `action_items[${i}].task`),
-    }));
-
-    // Enforce Level 1–4 content shaping from Damocles.docx
     const projected = {
-      title: raw.title,
+      title: maskField(raw.title || '', 'title'),
       date: raw.date,
-      venue: raw.venue,
-      attendees: raw.attendees,
-      apologies: raw.apologies,
+      venue: maskField(raw.venue || '', 'venue'),
+      attendees: (raw.attendees || []).map((item, i) => maskField(item, `attendees[${i}]`)),
+      apologies: (raw.apologies || []).map((item, i) => maskField(item, `apologies[${i}]`)),
       next_meeting_date: raw.next_meeting_date,
-      summary: maskedSummary,
     };
 
-    if (user.role_level === ROLE_LEVELS.ADMIN || user.role_level === ROLE_LEVELS.MANAGER) {
-      projected.agenda_items = maskedAgenda;
-      projected.discussions = maskedDiscussions;
-      projected.decisions = maskedDecisions;
-      projected.action_items = maskedActions;
-    } else if (user.role_level === ROLE_LEVELS.STAFF) {
-      // Level 3: Summary minutes + decisions + action items (no raw discussions)
-      projected.agenda_items = maskedAgenda;
-      projected.discussions = [];
-      projected.decisions = maskedDecisions;
-      projected.action_items = maskedActions;
+    if (user.role_level <= ROLE_LEVELS.STAFF) {
+      projected.summary = maskField(raw.summary || '', 'summary');
+      projected.agenda_items = (raw.agenda_items || []).map((item, i) =>
+        maskField(item, `agenda_items[${i}]`)
+      );
     } else {
-      // Level 4: Public decisions + action items only
       projected.summary = 'Guest view: showing public decisions and action items only.';
       projected.agenda_items = [];
-      projected.discussions = [];
-      projected.decisions = maskedDecisions;
-      projected.action_items = maskedActions;
     }
+
+    if (user.role_level <= ROLE_LEVELS.MANAGER) {
+      projected.discussions = (raw.discussions || []).map((item, i) =>
+        maskField(item, `discussions[${i}]`)
+      );
+    } else {
+      projected.discussions = [];
+    }
+
+    projected.decisions = (raw.decisions || []).map((item, i) =>
+      maskField(item, `decisions[${i}]`)
+    );
+    projected.action_items = (raw.action_items || []).map((item, i) => ({
+      ...item,
+      task: maskField(item.task || '', `action_items[${i}].task`),
+      owner: maskField(item.owner || '', `action_items[${i}].owner`),
+      deadline: maskField(item.deadline || '', `action_items[${i}].deadline`),
+    }));
 
     return {
       id: minutes.id,
@@ -464,6 +677,7 @@ export class SecureMeetService {
       updated_at: minutes.updated_at,
       content: projected,
       redactions: redactionSummary,
+      disclosed_redaction_ids: allowedIds.disclosedIds || [],
       access_tier: getRoleName(user.role_level),
     };
   }
@@ -485,7 +699,11 @@ export class SecureMeetService {
       action: 'meeting.view',
       resourceType: 'meeting',
       resourceId: meetingId,
-      metadata: { role_level: actor.role_level },
+      metadata: {
+        role_level: actor.role_level,
+        version: projectedMinutes?.version ?? null,
+        disclosed_redaction_ids: projectedMinutes?.disclosed_redaction_ids || [],
+      },
     });
 
     return {
@@ -510,20 +728,38 @@ export class SecureMeetService {
   listVersions(actor, meetingId) {
     const minutes = this.store.state.minutes.find((mn) => mn.meeting_id === meetingId);
     if (!minutes) throw new HttpError(404, 'Minutes not found.');
-    const versions = this.store.state.minutes_versions
+    const canSeeHistoryDetails = actor.role_level <= ROLE_LEVELS.MANAGER;
+
+    this.logAudit({
+      actor,
+      action: 'minutes.versions_view',
+      resourceType: 'minutes',
+      resourceId: minutes.id,
+      metadata: { meeting_id: meetingId, detailed: canSeeHistoryDetails },
+    });
+
+    return this.store.state.minutes_versions
       .filter((v) => v.minute_id === minutes.id)
       .sort((a, b) => b.version - a.version)
-      .map((v) => ({
-        id: v.id,
-        minute_id: v.minute_id,
-        version: v.version,
-        summary_note: v.summary_note,
-        diff: v.diff,
-        changed_by: v.changed_by,
-        changed_by_name: v.changed_by_name,
-        created_at: v.created_at,
-      }));
-    return versions;
+      .map((v) =>
+        canSeeHistoryDetails
+          ? {
+              id: v.id,
+              minute_id: v.minute_id,
+              version: v.version,
+              summary_note: v.summary_note,
+              diff: v.diff,
+              changed_by: v.changed_by,
+              changed_by_name: v.changed_by_name,
+              created_at: v.created_at,
+            }
+          : {
+              version: v.version,
+              summary_note: '',
+              changed_by_name: '',
+              created_at: v.created_at,
+            }
+      );
   }
 
   rollbackMinutes(actor, meetingId, targetVersion) {
@@ -559,6 +795,14 @@ export class SecureMeetService {
       created_at: now,
     };
     this.store.state.minutes_versions.push(newVersionRecord);
+
+    // Ensure restored content is auto-scanned while preserving manual redactions
+    const rescanned = scanMinutesForRedactions({
+      minuteId: minutes.id,
+      content: restoredContent,
+      createdBy: actor.id,
+    });
+    this.addRedactionsDeduped(minutes.id, rescanned);
     this.store.save();
 
     this.logAudit({
@@ -581,6 +825,18 @@ export class SecureMeetService {
     if (!redaction) throw new HttpError(404, 'Redaction item not found.');
     if (!reason || !String(reason).trim()) {
       throw new HttpError(400, 'A justification reason is required.');
+    }
+    if (!isFieldVisibleToRole(actor.role_level, redaction.field_path)) {
+      throw new HttpError(403, 'You do not have access to the section containing that redaction.');
+    }
+    if (canSeeOriginalByRole(actor.role_level, redaction.sensitivity_level)) {
+      throw new HttpError(400, 'This item is already visible at your clearance level.');
+    }
+    const existingPending = this.store.state.disclosure_requests.find(
+      (r) => r.user_id === actor.id && r.redaction_id === redaction_id && r.status === 'pending'
+    );
+    if (existingPending) {
+      throw new HttpError(409, 'You already have a pending disclosure request for this item.');
     }
 
     const request = {
@@ -627,6 +883,9 @@ export class SecureMeetService {
     }
     const req = this.store.state.disclosure_requests.find((r) => r.id === requestId);
     if (!req) throw new HttpError(404, 'Disclosure request not found.');
+    if (req.status !== 'pending') {
+      throw new HttpError(409, `Cannot decide a request that is already "${req.status}".`);
+    }
     if (!['approved', 'rejected'].includes(decision)) {
       throw new HttpError(400, 'decision must be "approved" or "rejected".');
     }
@@ -652,6 +911,33 @@ export class SecureMeetService {
       resourceType: 'disclosure_request',
       resourceId: req.id,
       metadata: { redaction_id: req.redaction_id, expires_at: req.expires_at, note: req.decision_note },
+    });
+    return req;
+  }
+
+  revokeDisclosure(actor, requestId, { note = '' } = {}) {
+    if (!canApproveDisclosure(actor.role_level)) {
+      throw new HttpError(403, 'Only Admin / CEO / Board can revoke disclosures.');
+    }
+    const req = this.store.state.disclosure_requests.find((r) => r.id === requestId);
+    if (!req) throw new HttpError(404, 'Disclosure request not found.');
+    if (req.status !== 'approved') {
+      throw new HttpError(409, `Only active approved disclosures can be revoked (status: "${req.status}").`);
+    }
+    const now = new Date().toISOString();
+    req.status = 'expired';
+    req.expires_at = now;
+    req.revoked_by = actor.id;
+    req.revoked_at = now;
+    req.decision_note = String(note || req.decision_note || 'Revoked early by admin').trim();
+    this.store.save();
+
+    this.logAudit({
+      actor,
+      action: 'disclosure.revoked',
+      resourceType: 'disclosure_request',
+      resourceId: req.id,
+      metadata: { redaction_id: req.redaction_id, note: req.decision_note },
     });
     return req;
   }

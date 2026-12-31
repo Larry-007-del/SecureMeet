@@ -1,5 +1,4 @@
 const state = {
-  token: localStorage.getItem('sm_token') || null,
   user: null,
   meetings: [],
   selectedMeetingId: null,
@@ -27,9 +26,13 @@ function toast(message) {
 
 async function api(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
-  if (state.token) headers.Authorization = `Bearer ${state.token}`;
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { credentials: 'same-origin', ...options, headers });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/me') {
+    state.user = null;
+    showLogin();
+    throw new Error('Session expired. Please sign in again.');
+  }
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
@@ -45,9 +48,12 @@ function renderAuthBar() {
     <span>${esc(state.user.name)}</span>
     <button class="btn small" id="logout-btn">Sign out</button>
   `;
-  $('#logout-btn').addEventListener('click', () => {
-    localStorage.removeItem('sm_token');
-    state.token = null;
+  $('#logout-btn').addEventListener('click', async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local UI state even if session was already expired
+    }
     state.user = null;
     state.selectedMeetingId = null;
     showLogin();
@@ -63,11 +69,14 @@ function showLogin() {
 function showApp() {
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
+  const isAdmin = state.user.role_level === 1;
   const isAdminOrMgr = state.user.role_level <= 2;
-  $$('.admin-only').forEach((el) => el.classList.toggle('hidden', !isAdminOrMgr));
+  $$('.admin-only').forEach((el) => el.classList.toggle('hidden', !isAdmin));
+  const newMeetingTab = $('[data-tab="new-meeting"]');
+  if (newMeetingTab) newMeetingTab.classList.toggle('hidden', !isAdminOrMgr);
   renderAuthBar();
-  loadMeetings();
-  loadDisclosures();
+  loadMeetings().catch((err) => toast(err.message));
+  loadDisclosures().catch((err) => toast(err.message));
 }
 
 async function login(email, password) {
@@ -77,9 +86,7 @@ async function login(email, password) {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
-    state.token = data.token;
     state.user = data.user;
-    localStorage.setItem('sm_token', data.token);
     showApp();
   } catch (err) {
     $('#login-error').textContent = err.message;
@@ -127,7 +134,6 @@ async function loadMeetingDetail(meetingId) {
   const m = view.minutes?.content || {};
   const perms = view.permissions;
   const redactions = view.minutes?.redactions || [];
-  const tokenParam = encodeURIComponent(state.token);
 
   const redactionHtml = redactions.length
     ? `<div class="redaction-box">
@@ -205,8 +211,8 @@ async function loadMeetingDetail(meetingId) {
         <small class="muted">Viewing as <strong>${esc(view.minutes?.access_tier)}</strong> &bull; Version <strong>v${view.minutes?.version}</strong></small>
       </div>
       <div class="actions-bar">
-        <a class="btn small" target="_blank" href="/api/meetings/${meetingId}/export/html?token=${tokenParam}">Preview Print Layout</a>
-        <a class="btn small primary" href="/api/meetings/${meetingId}/export/pdf?token=${tokenParam}">Download PDF</a>
+        <a class="btn small" target="_blank" href="/api/meetings/${meetingId}/export/html">Preview Print Layout</a>
+        <a class="btn small primary" href="/api/meetings/${meetingId}/export/pdf">Download PDF</a>
       </div>
     </div>
 
@@ -437,14 +443,11 @@ $('#meeting-form').addEventListener('submit', async (e) => {
 
 // Boot
 (async function init() {
-  if (!state.token) return showLogin();
   try {
     const data = await api('/api/me');
     state.user = data.user;
     showApp();
   } catch {
-    localStorage.removeItem('sm_token');
-    state.token = null;
     showLogin();
   }
 })();
