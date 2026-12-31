@@ -182,12 +182,30 @@ async function loadMeetingDetail(meetingId) {
     )
     .join('');
 
+  const itemIds = view.minutes?.item_ids || {};
+  const snippet = (s) => esc(String(s || '').slice(0, 48));
+  const fieldOptions = [
+    `<option value="summary">Summary: ${snippet(m.summary)}</option>`,
+    ...(m.discussions || []).map(
+      (text, i) => `<option value="discussions:${esc(itemIds.discussions?.[i])}">Discussion ${i + 1}: ${snippet(text)}</option>`
+    ),
+    ...(m.decisions || []).map(
+      (text, i) => `<option value="decisions:${esc(itemIds.decisions?.[i])}">Decision ${i + 1}: ${snippet(text)}</option>`
+    ),
+    ...(m.agenda_items || []).map(
+      (text, i) => `<option value="agenda_items:${esc(itemIds.agenda_items?.[i])}">Agenda ${i + 1}: ${snippet(text)}</option>`
+    ),
+    ...(m.action_items || []).map(
+      (a, i) => `<option value="action_items:${esc(itemIds.action_items?.[i])}.task">Action ${i + 1} task: ${snippet(a.task)}</option>`
+    ),
+  ].join('');
+
   const manualRedactionHtml = perms.can_redact_manually
     ? `<form id="manual-redaction-form" class="redaction-box stack">
         <strong>Manual Redaction (Admin)</strong>
         <div class="grid-2">
           <input id="mr-original" placeholder="Exact phrase to hide" required />
-          <input id="mr-field" value="discussions[1]" placeholder="Field path (e.g. decisions[0])" required />
+          <select id="mr-field" required>${fieldOptions}</select>
           <input id="mr-mask" value="[REDACTED - CONFIDENTIAL]" placeholder="Mask label" />
           <select id="mr-level">
             <option value="1">Sensitivity 1 (Admin/CEO only)</option>

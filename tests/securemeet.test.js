@@ -95,7 +95,7 @@ test('RBAC Levels 1-4 enforce redaction, hide audio/transcript, and avoid cross-
 
   const staffView = service.getMeetingForUser(staff, meetingId);
   assert.equal(staffView.minutes.content.discussions.length, 0);
-  assert.ok(!staffView.minutes.redactions.some((r) => r.field_path.startsWith('discussions[')));
+  assert.ok(!staffView.minutes.redactions.some((r) => r.field_path.startsWith('discussions[') || r.field_path.startsWith('discussions:')));
   assert.ok(!staffView.minutes.content.decisions.some((d) => d.includes('500k')));
 
   const guestView = service.getMeetingForUser(guest, meetingId);
@@ -293,4 +293,125 @@ test('HTTP security: blocks unauth admin register, query tokens, traversal, and 
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(afterLogout.status, 401);
+});
+
+test('Inserting or reordering decisions keeps UUID-anchored redactions locked', (t) => {
+  const store = new JsonStore(makeTempDb(t));
+  const service = seedDemoData(store);
+  const meetingId = store.state.meetings[0].id;
+  const admin = store.state.users.find((u) => u.role_level === 1);
+  const staff = store.state.users.find((u) => u.role_level === 3);
+
+  const beforeAdmin = service.getMeetingForUser(admin, meetingId);
+  const beforeDecisions = beforeAdmin.minutes.content.decisions;
+  const beforeIds = beforeAdmin.minutes.item_ids.decisions;
+  assert.ok(beforeDecisions.length >= 2);
+  assert.ok(beforeIds.every(Boolean));
+
+  // Prepend a new public decision and reverse the existing decisions
+  service.updateMinutes(
+    admin,
+    meetingId,
+    { decisions: ['New public announcement for Q3.', ...beforeDecisions.slice().reverse()] },
+    'Insert top line and reorder'
+  );
+
+  const afterStaff = service.getMeetingForUser(staff, meetingId);
+  const afterAdmin = service.getMeetingForUser(admin, meetingId);
+  assert.equal(afterAdmin.minutes.item_ids.decisions[1], beforeIds[beforeIds.length - 1]);
+  assert.equal(afterAdmin.minutes.item_ids.decisions[afterAdmin.minutes.item_ids.decisions.length - 1], beforeIds[0]);
+  assert.ok(afterStaff.minutes.content.decisions[0].includes('Q3'));
+  assert.ok(!afterStaff.minutes.content.decisions.some((d) => d.includes('cut 20 staff')));
+  assert.ok(!afterStaff.minutes.content.decisions.some((d) => d.includes('500k')));
+});
+
+test('Rollback restores version redaction snapshot while preserving manual redactions and version immutability', (t) => {
+  const store = new JsonStore(makeTempDb(t));
+  const service = seedDemoData(store);
+  const meetingId = store.state.meetings[0].id;
+  const admin = store.state.users.find((u) => u.role_level === 1);
+  const staff = store.state.users.find((u) => u.role_level === 3);
+
+  const v1RowSnapshot = structuredClone(store.state.minutes_versions.find((v) => v.version === 1));
+  service.addManualRedaction(admin, meetingId, {
+    original_text: 'public product launch',
+    field_path: 'decisions[2]', // legacy index path resolved to UUID
+    masked_text: '[MANUAL MASK]',
+    sensitivity_level: 1,
+  });
+
+  // v1 row in minutes_versions must remain unchanged (immutable)
+  const v1RowAfter = store.state.minutes_versions.find((v) => v.version === 1);
+  assert.deepEqual(v1RowAfter.redaction_ids, v1RowSnapshot.redaction_ids);
+
+  // v2 adds a new secret, then v3 rolls back to v1
+  service.updateMinutes(admin, meetingId, { summary: 'Temp secret budget is 999k.' }, 'Oops');
+  service.rollbackMinutes(admin, meetingId, 1);
+
+  const staffAfter = service.getMeetingForUser(staff, meetingId);
+  assert.ok(!staffAfter.minutes.content.summary.includes('999k'));
+  assert.ok(!staffAfter.minutes.redactions.some((r) => r.field_path === 'summary'));
+  assert.ok(staffAfter.minutes.content.decisions.some((d) => d.includes('[MANUAL MASK]')));
+});
+
+test('Multi-page PDF avoids truncation, encodes Unicode via WinAnsi, and watermarks disclosed copies', (t) => {
+  const store = new JsonStore(makeTempDb(t));
+  const service = seedDemoData(store);
+  const meetingId = store.state.meetings[0].id;
+  const admin = store.state.users.find((u) => u.role_level === 1);
+  const staff = store.state.users.find((u) => u.role_level === 3);
+
+  const longDiscussions = Array.from(
+    { length: 75 },
+    (_, i) => `Speaker 1 (00:${String(i % 60).padStart(2, '0')}): Item #${i + 1} with £100, €200, ₵500, René — ${'x'.repeat(110)}`
+  );
+  service.updateMinutes(admin, meetingId, { discussions: longDiscussions }, 'Multi-page stress test');
+
+  const adminView = service.getMeetingForUser(admin, meetingId);
+  const pdfBuf = buildMinutesPdfBuffer(adminView, service.getExportMetadata(admin, adminView));
+  const pdfText = pdfBuf.toString('ascii');
+  assert.ok(pdfText.startsWith('%PDF-1.4'));
+  assert.ok(pdfText.includes('/Count 3') || /\/Count [2-9]/.test(pdfText));
+  assert.ok(pdfText.includes('Item #75'));
+  assert.ok(pdfText.includes('\\243100')); // £ via WinAnsi octal
+  assert.ok(pdfText.includes('\\200200')); // € via WinAnsi octal
+  assert.ok(pdfText.includes('GHS 500')); // ₵ transliterated cleanly
+  assert.ok(pdfText.includes('Ren\\351')); // é via WinAnsi octal
+  assert.ok(pdfText.includes('Page 1 of'));
+
+  // Grant disclosure to Staff and confirm dynamic disclosure watermark appears
+  const staffBefore = service.getMeetingForUser(staff, meetingId);
+  const target = staffBefore.minutes.redactions.find((r) => r.redacted && r.entity_type === 'STAFF_ACTION');
+  const req = service.requestDisclosure(staff, { redaction_id: target.id, reason: 'Audit' });
+  service.decideDisclosure(admin, req.id, { decision: 'approved', hours: 12 });
+
+  const staffView = service.getMeetingForUser(staff, meetingId);
+  const meta = service.getExportMetadata(staff, staffView);
+  const disclosedHtml = renderMinutesPrintableHtml(staffView, meta);
+  const disclosedPdf = buildMinutesPdfBuffer(staffView, meta).toString('ascii');
+  assert.ok(disclosedHtml.includes('Active Temporary Disclosure Copy'));
+  assert.ok(disclosedHtml.includes(meta.documentHash.slice(0, 16)));
+  assert.ok(disclosedPdf.includes('DISCLOSED COPY'));
+  assert.ok(disclosedPdf.includes('ACTIVE TEMPORARY DISCLOSURES'));
+});
+
+test('Legacy bracket-path redactions migrate to UUID paths on service boot', (t) => {
+  const dbPath = makeTempDb(t);
+  const store = new JsonStore(dbPath);
+  const service = seedDemoData(store);
+  const minutes = store.state.minutes[0];
+
+  // Simulate legacy plain-string decision and bracket-path redaction
+  minutes.content.decisions = minutes.content.decisions.map((d) => d.text);
+  const r = store.state.redactions.find((x) => x.field_path.startsWith('decisions:'));
+  r.field_path = 'decisions[0]';
+  delete minutes.active_redaction_ids;
+  store.save();
+
+  const reloadedStore = new JsonStore(dbPath);
+  const migratedService = new (service.constructor)(reloadedStore);
+  assert.ok(reloadedStore.state.minutes[0].content.decisions[0].id);
+  assert.ok(reloadedStore.state.redactions.find((x) => x.id === r.id).field_path.startsWith('decisions:'));
+  assert.ok(Array.isArray(reloadedStore.state.minutes[0].active_redaction_ids));
+  assert.ok(migratedService);
 });

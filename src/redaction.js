@@ -131,7 +131,8 @@ export function revealRedaction(redactionRecord) {
 }
 
 /**
- * Scan structured minutes fields consistently (including metadata and all action_item fields).
+ * Scan structured minutes fields consistently using stable item UUID anchors
+ * (<field>:<uuid> and action_items:<uuid>.<subkey>) when items carry ids.
  */
 export function scanMinutesForRedactions({ minuteId, content, createdBy = null }) {
   const redactions = [];
@@ -164,9 +165,15 @@ export function scanMinutesForRedactions({ minuteId, content, createdBy = null }
       if (typeof item === 'string') {
         scanString(item, `${prefix}[${index}]`);
       } else if (item && typeof item === 'object') {
+        const anchor = item.id ? `${prefix}:${item.id}` : `${prefix}[${index}]`;
+        if (typeof item.text === 'string' && Object.keys(item).every((k) => k === 'id' || k === 'text')) {
+          scanString(item.text, anchor);
+          return;
+        }
         for (const [key, value] of Object.entries(item)) {
+          if (key === 'id') continue;
           if (typeof value === 'string') {
-            scanString(value, `${prefix}[${index}].${key}`);
+            scanString(value, `${anchor}.${key}`);
           }
         }
       }

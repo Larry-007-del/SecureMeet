@@ -231,7 +231,8 @@ export function createAppServer({ dbPath, seed = false } = {}) {
         const exportHtmlMatch = pathname.match(/^\/api\/meetings\/([^/]+)\/export\/html$/);
         if (method === 'GET' && exportHtmlMatch) {
           const view = service.getMeetingForUser(actor, exportHtmlMatch[1]);
-          const html = renderMinutesPrintableHtml(view);
+          const exportMeta = service.getExportMetadata(actor, view);
+          const html = renderMinutesPrintableHtml(view, exportMeta);
           service.logAudit({
             actor,
             action: 'minutes.export_html',
@@ -240,7 +241,9 @@ export function createAppServer({ dbPath, seed = false } = {}) {
             metadata: {
               version: view.minutes?.version ?? null,
               access_tier: view.minutes?.access_tier ?? null,
+              document_hash: exportMeta.documentHash,
               disclosed_redaction_ids: view.minutes?.disclosed_redaction_ids || [],
+              disclosure_ids: exportMeta.disclosures.map((d) => d.id),
             },
           });
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -250,7 +253,8 @@ export function createAppServer({ dbPath, seed = false } = {}) {
         const exportPdfMatch = pathname.match(/^\/api\/meetings\/([^/]+)\/export\/pdf$/);
         if (method === 'GET' && exportPdfMatch) {
           const view = service.getMeetingForUser(actor, exportPdfMatch[1]);
-          const pdfBuffer = buildMinutesPdfBuffer(view);
+          const exportMeta = service.getExportMetadata(actor, view);
+          const pdfBuffer = buildMinutesPdfBuffer(view, exportMeta);
           const safeId = exportPdfMatch[1].replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'meeting';
           service.logAudit({
             actor,
@@ -260,7 +264,9 @@ export function createAppServer({ dbPath, seed = false } = {}) {
             metadata: {
               version: view.minutes?.version ?? null,
               access_tier: view.minutes?.access_tier ?? null,
+              document_hash: exportMeta.documentHash,
               disclosed_redaction_ids: view.minutes?.disclosed_redaction_ids || [],
+              disclosure_ids: exportMeta.disclosures.map((d) => d.id),
             },
           });
           res.writeHead(200, {

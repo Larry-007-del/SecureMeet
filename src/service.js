@@ -17,7 +17,12 @@ import {
   revealRedaction,
   redactionFingerprint,
 } from './redaction.js';
-import { generateMinutesFromTranscript, diffMinutes } from './minutes.js';
+import {
+  generateMinutesFromTranscript,
+  normalizeMinutesContent,
+  asTextItem,
+  diffMinutes,
+} from './minutes.js';
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -27,7 +32,7 @@ export class HttpError extends Error {
 }
 
 const VALID_FIELD_PATH =
-  /^(\*|title|venue|summary|(attendees|apologies|agenda_items|discussions|decisions)\[\d+\]|action_items\[\d+\]\.(task|owner|deadline))$/;
+  /^(\*|title|venue|summary|(attendees|apologies|agenda_items|discussions|decisions):[a-zA-Z0-9_-]+|action_items:[a-zA-Z0-9_-]+\.(task|owner|deadline))$/;
 
 function publicUser(user) {
   if (!user) return null;
@@ -37,8 +42,14 @@ function publicUser(user) {
 
 function isFieldVisibleToRole(roleLevel, fieldPath) {
   if (fieldPath === '*') return true;
-  if (fieldPath.startsWith('discussions[')) return roleLevel <= ROLE_LEVELS.MANAGER;
-  if (fieldPath === 'summary' || fieldPath.startsWith('agenda_items[')) {
+  if (fieldPath.startsWith('discussions[') || fieldPath.startsWith('discussions:')) {
+    return roleLevel <= ROLE_LEVELS.MANAGER;
+  }
+  if (
+    fieldPath === 'summary' ||
+    fieldPath.startsWith('agenda_items[') ||
+    fieldPath.startsWith('agenda_items:')
+  ) {
     return roleLevel <= ROLE_LEVELS.STAFF;
   }
   return true;
@@ -49,24 +60,44 @@ function fieldPathBelongsToKey(fieldPath, key) {
     fieldPath === '*' ||
     fieldPath === key ||
     fieldPath.startsWith(`${key}[`) ||
+    fieldPath.startsWith(`${key}:`) ||
     fieldPath.startsWith(`${key}.`)
   );
 }
 
-function readFieldAtPath(content, fieldPath) {
-  if (!content) return null;
-  if (['title', 'venue', 'summary'].includes(fieldPath)) {
-    return typeof content[fieldPath] === 'string' ? content[fieldPath] : null;
-  }
+/**
+ * Convert legacy bracket paths (e.g. decisions[0], action_items[1].task)
+ * to stable UUID paths using current minutes content.
+ */
+function resolveFieldPath(content, fieldPath) {
+  if (!content || !fieldPath) return fieldPath;
   const arrMatch = fieldPath.match(/^(attendees|apologies|agenda_items|discussions|decisions)\[(\d+)\]$/);
   if (arrMatch) {
-    const val = content[arrMatch[1]]?.[Number(arrMatch[2])];
-    return typeof val === 'string' ? val : null;
+    const item = content[arrMatch[1]]?.[Number(arrMatch[2])];
+    return item && typeof item === 'object' && item.id ? `${arrMatch[1]}:${item.id}` : fieldPath;
   }
   const actionMatch = fieldPath.match(/^action_items\[(\d+)\]\.(task|owner|deadline)$/);
   if (actionMatch) {
-    const val = content.action_items?.[Number(actionMatch[1])]?.[actionMatch[2]];
-    return typeof val === 'string' ? val : null;
+    const item = content.action_items?.[Number(actionMatch[1])];
+    return item && item.id ? `action_items:${item.id}.${actionMatch[2]}` : fieldPath;
+  }
+  return fieldPath;
+}
+
+function readFieldAtPath(content, fieldPath) {
+  if (!content || !fieldPath) return null;
+  if (['title', 'venue', 'summary'].includes(fieldPath)) {
+    return typeof content[fieldPath] === 'string' ? content[fieldPath] : null;
+  }
+  const uuidArrMatch = fieldPath.match(/^(attendees|apologies|agenda_items|discussions|decisions):([a-zA-Z0-9_-]+)$/);
+  if (uuidArrMatch) {
+    const item = (content[uuidArrMatch[1]] || []).find((entry) => entry?.id === uuidArrMatch[2]);
+    return item ? asTextItem(item).text : null;
+  }
+  const uuidActionMatch = fieldPath.match(/^action_items:([a-zA-Z0-9_-]+)\.(task|owner|deadline)$/);
+  if (uuidActionMatch) {
+    const item = (content.action_items || []).find((entry) => entry?.id === uuidActionMatch[1]);
+    return item && typeof item[uuidActionMatch[2]] === 'string' ? item[uuidActionMatch[2]] : null;
   }
   return null;
 }
@@ -89,6 +120,52 @@ function computeAuditHash(entry) {
 export class SecureMeetService {
   constructor(store) {
     this.store = store;
+    this.migrateLegacyState();
+  }
+
+  /**
+   * One-time in-place upgrade for legacy stores using plain-string arrays
+   * or index-based redaction paths (discussions[0] -> discussions:<uuid>).
+   */
+  migrateLegacyState() {
+    let changed = false;
+    for (const minutes of this.store.state.minutes) {
+      const content = minutes.content || {};
+      const needsItemNormalization = ['attendees', 'apologies', 'agenda_items', 'discussions', 'decisions', 'action_items'].some(
+        (field) =>
+          Array.isArray(content[field]) &&
+          content[field].some((item) => typeof item === 'string' || !item?.id)
+      );
+      if (needsItemNormalization) {
+        minutes.content = normalizeMinutesContent(content);
+        changed = true;
+      }
+
+      const minuteRedactions = this.store.state.redactions.filter((r) => r.minute_id === minutes.id);
+      for (const r of minuteRedactions) {
+        if (r.field_path.includes('[')) {
+          const resolved = resolveFieldPath(minutes.content, r.field_path);
+          if (resolved !== r.field_path) {
+            r.field_path = resolved;
+            r.original_text_hmac = redactionFingerprint(resolved, revealRedaction(r));
+            changed = true;
+          }
+        }
+      }
+
+      if (!Array.isArray(minutes.active_redaction_ids)) {
+        minutes.active_redaction_ids = minuteRedactions.map((r) => r.id);
+        changed = true;
+      }
+    }
+    if (changed) this.store.save();
+  }
+
+  getActiveRedactions(minutes) {
+    const all = this.store.state.redactions.filter((r) => r.minute_id === minutes.id);
+    if (!Array.isArray(minutes.active_redaction_ids)) return all;
+    const activeSet = new Set(minutes.active_redaction_ids);
+    return all.filter((r) => activeSet.has(r.id));
   }
 
   // ---- Audit (hash-chained) ----
@@ -189,7 +266,7 @@ export class SecureMeetService {
           name: payload.name,
           email: payload.email,
           password: payload.password,
-          roleLevel: ROLE_LEVELS.GUEST, // Always lowest privilege on self-registration
+          roleLevel: ROLE_LEVELS.GUEST,
           department: payload.department,
         },
         null
@@ -242,21 +319,27 @@ export class SecureMeetService {
 
   // ---- Redaction Dedupe Helper ----
   addRedactionsDeduped(minuteId, candidates) {
-    const existingFingerprints = new Set(
-      this.store.state.redactions
-        .filter((r) => r.minute_id === minuteId)
-        .map((r) => r.original_text_hmac || redactionFingerprint(r.field_path, revealRedaction(r)))
-    );
+    const existingByFingerprint = new Map();
+    for (const r of this.store.state.redactions) {
+      if (r.minute_id !== minuteId) continue;
+      const fp = r.original_text_hmac || redactionFingerprint(r.field_path, revealRedaction(r));
+      existingByFingerprint.set(fp, r.id);
+    }
 
     let added = 0;
+    const matchedIds = [];
     for (const r of candidates) {
       const fp = r.original_text_hmac || redactionFingerprint(r.field_path, revealRedaction(r));
-      if (existingFingerprints.has(fp)) continue;
-      existingFingerprints.add(fp);
+      if (existingByFingerprint.has(fp)) {
+        matchedIds.push(existingByFingerprint.get(fp));
+        continue;
+      }
+      existingByFingerprint.set(fp, r.id);
       this.store.state.redactions.push(r);
+      matchedIds.push(r.id);
       added += 1;
     }
-    return added;
+    return { added, matchedIds };
   }
 
   // ---- Meetings & Transcripts ----
@@ -316,10 +399,8 @@ export class SecureMeetService {
     return this.store.state.meetings.map((m) => {
       const minutes = this.store.state.minutes.find((mn) => mn.meeting_id === m.id);
       const visibleRedactionCount = minutes
-        ? this.store.state.redactions.filter(
-            (r) =>
-              r.minute_id === minutes.id &&
-              (!actor || isFieldVisibleToRole(actor.role_level, r.field_path))
+        ? this.getActiveRedactions(minutes).filter(
+            (r) => !actor || isFieldVisibleToRole(actor.role_level, r.field_path)
           ).length
         : 0;
       return {
@@ -348,9 +429,17 @@ export class SecureMeetService {
       .filter((t) => t.meeting_id === meetingId)
       .sort((a, b) => a.seq - b.seq);
 
-    const content = generateMinutesFromTranscript({ meeting, transcriptLines, overrides });
     let minutes = this.store.state.minutes.find((mn) => mn.meeting_id === meetingId);
     const now = new Date().toISOString();
+    const content = generateMinutesFromTranscript({
+      meeting,
+      transcriptLines,
+      overrides,
+      previousContent: minutes?.content || null,
+    });
+
+    let summaryNote = 'Initial generated minutes';
+    let diff = { changedFields: Object.keys(content), itemChanges: {} };
 
     if (!minutes) {
       minutes = {
@@ -358,37 +447,17 @@ export class SecureMeetService {
         meeting_id: meetingId,
         version: 1,
         content,
+        active_redaction_ids: [],
         created_by: actor.id,
         updated_at: now,
       };
       this.store.state.minutes.push(minutes);
-      this.store.state.minutes_versions.push({
-        id: newId(),
-        minute_id: minutes.id,
-        version: 1,
-        content: structuredClone(content),
-        summary_note: 'Initial generated minutes',
-        diff: { changedFields: Object.keys(content) },
-        changed_by: actor.id,
-        changed_by_name: actor.name,
-        created_at: now,
-      });
     } else {
-      const diff = diffMinutes(minutes.content, content);
+      diff = diffMinutes(minutes.content, content);
       minutes.version += 1;
       minutes.content = content;
       minutes.updated_at = now;
-      this.store.state.minutes_versions.push({
-        id: newId(),
-        minute_id: minutes.id,
-        version: minutes.version,
-        content: structuredClone(content),
-        summary_note: 'Regenerated from transcript',
-        diff,
-        changed_by: actor.id,
-        changed_by_name: actor.name,
-        created_at: now,
-      });
+      summaryNote = 'Regenerated from transcript';
     }
 
     const autoRedactions = scanMinutesForRedactions({
@@ -396,7 +465,35 @@ export class SecureMeetService {
       content,
       createdBy: actor.id,
     });
-    const addedCount = this.addRedactionsDeduped(minutes.id, autoRedactions);
+    const { added, matchedIds } = this.addRedactionsDeduped(minutes.id, autoRedactions);
+    const activeIds = new Set(matchedIds);
+
+    // Preserve any manual redactions whose text still appears in regenerated content
+    for (const r of this.store.state.redactions) {
+      if (r.minute_id !== minutes.id || r.source !== 'manual') continue;
+      if (r.field_path === '*') {
+        activeIds.add(r.id);
+        continue;
+      }
+      const fieldText = readFieldAtPath(content, r.field_path);
+      if (fieldText !== null && fieldText.includes(revealRedaction(r))) {
+        activeIds.add(r.id);
+      }
+    }
+
+    minutes.active_redaction_ids = Array.from(activeIds);
+    this.store.state.minutes_versions.push({
+      id: newId(),
+      minute_id: minutes.id,
+      version: minutes.version,
+      content: structuredClone(content),
+      redaction_ids: [...minutes.active_redaction_ids],
+      summary_note: summaryNote,
+      diff,
+      changed_by: actor.id,
+      changed_by_name: actor.name,
+      created_at: now,
+    });
 
     meeting.status = 'summarized';
     meeting.updated_at = now;
@@ -410,7 +507,7 @@ export class SecureMeetService {
       metadata: {
         meeting_id: meetingId,
         version: minutes.version,
-        auto_redactions_created: addedCount,
+        auto_redactions_created: added,
       },
     });
     return minutes;
@@ -426,12 +523,11 @@ export class SecureMeetService {
     const patch = newContent && typeof newContent === 'object' ? newContent : {};
     const patchKeys = Object.keys(patch);
 
-    // Prevent Managers from overwriting any section containing redactions above their clearance
     if (actor.role_level > ROLE_LEVELS.ADMIN && patchKeys.length > 0) {
-      const allowedIds = this.getAllowedRedactionIds(actor, minutes.id);
-      const minuteRedactions = this.store.state.redactions.filter((r) => r.minute_id === minutes.id);
+      const allowedIds = this.getAllowedRedactionIds(actor, minutes);
+      const activeRedactions = this.getActiveRedactions(minutes);
       for (const key of patchKeys) {
-        const blocksEdit = minuteRedactions.some(
+        const blocksEdit = activeRedactions.some(
           (r) => !allowedIds.has(r.id) && fieldPathBelongsToKey(r.field_path, key)
         );
         if (blocksEdit) {
@@ -443,7 +539,7 @@ export class SecureMeetService {
       }
     }
 
-    const merged = { ...minutes.content, ...patch };
+    const merged = normalizeMinutesContent({ ...minutes.content, ...patch }, minutes.content);
     const diff = diffMinutes(minutes.content, merged);
     const now = new Date().toISOString();
 
@@ -466,11 +562,31 @@ export class SecureMeetService {
       minutes.content = merged;
       minutes.updated_at = now;
 
+      const scanned = scanMinutesForRedactions({
+        minuteId: minutes.id,
+        content: merged,
+        createdBy: actor.id,
+      });
+      const { matchedIds } = this.addRedactionsDeduped(minutes.id, scanned);
+      const activeIds = new Set([...(minutes.active_redaction_ids || []), ...matchedIds]);
+
+      // Keep active snapshot strictly tied to matches present in merged content
+      for (const r of this.store.state.redactions) {
+        if (r.minute_id !== minutes.id || !activeIds.has(r.id)) continue;
+        if (r.field_path === '*') continue;
+        const text = readFieldAtPath(merged, r.field_path);
+        if (text === null || !text.includes(revealRedaction(r))) {
+          activeIds.delete(r.id);
+        }
+      }
+      minutes.active_redaction_ids = Array.from(activeIds);
+
       versionRecord = {
         id: newId(),
         minute_id: minutes.id,
         version: minutes.version,
         content: structuredClone(merged),
+        redaction_ids: [...minutes.active_redaction_ids],
         summary_note: summaryNote,
         diff,
         changed_by: actor.id,
@@ -478,13 +594,6 @@ export class SecureMeetService {
         created_at: now,
       };
       this.store.state.minutes_versions.push(versionRecord);
-
-      const newRedactions = scanMinutesForRedactions({
-        minuteId: minutes.id,
-        content: merged,
-        createdBy: actor.id,
-      });
-      this.addRedactionsDeduped(minutes.id, newRedactions);
       this.store.save();
 
       this.logAudit({
@@ -492,11 +601,15 @@ export class SecureMeetService {
         action: 'minutes.edit',
         resourceType: 'minutes',
         resourceId: minutes.id,
-        metadata: { version: minutes.version, changed_fields: diff.changedFields, note: summaryNote },
+        metadata: {
+          version: minutes.version,
+          changed_fields: diff.changedFields,
+          item_changes: diff.itemChanges,
+          note: summaryNote,
+        },
       });
     }
 
-    // Never return raw unredacted content directly
     const projected = this.projectMinutesForUser(actor, minutes);
     return {
       id: versionRecord.id,
@@ -508,6 +621,7 @@ export class SecureMeetService {
       changed_by_name: versionRecord.changed_by_name,
       created_at: versionRecord.created_at,
       content: projected.content,
+      item_ids: projected.item_ids,
       redactions: projected.redactions,
       access_tier: projected.access_tier,
     };
@@ -523,22 +637,24 @@ export class SecureMeetService {
     const {
       original_text,
       masked_text,
-      field_path,
+      field_path: rawFieldPath,
       sensitivity_level = 1,
       entity_type = 'MANUAL',
     } = payload;
-    if (!original_text || !field_path) {
+    if (!original_text || !rawFieldPath) {
       throw new HttpError(400, 'original_text and field_path are required.');
     }
     const level = Number(sensitivity_level);
     if (!Number.isInteger(level) || level < 1 || level > 3) {
       throw new HttpError(400, 'sensitivity_level must be an integer between 1 and 3.');
     }
-    if (!VALID_FIELD_PATH.test(field_path)) {
+
+    const fieldPath = resolveFieldPath(minutes.content, rawFieldPath);
+    if (!VALID_FIELD_PATH.test(fieldPath)) {
       throw new HttpError(400, 'Invalid field_path format.');
     }
-    if (field_path !== '*') {
-      const targetText = readFieldAtPath(minutes.content, field_path);
+    if (fieldPath !== '*') {
+      const targetText = readFieldAtPath(minutes.content, fieldPath);
       if (targetText === null || !targetText.includes(String(original_text))) {
         throw new HttpError(400, 'original_text was not found at the specified field_path.');
       }
@@ -549,15 +665,18 @@ export class SecureMeetService {
       entityType: entity_type,
       originalText: original_text,
       maskedText: masked_text || `[REDACTED - LEVEL ${level}+]`,
-      fieldPath: field_path,
+      fieldPath,
       sensitivityLevel: level,
       source: 'manual',
       createdBy: actor.id,
     });
-    const added = this.addRedactionsDeduped(minutes.id, [record]);
+    const { added } = this.addRedactionsDeduped(minutes.id, [record]);
     if (!added) {
       throw new HttpError(409, 'An identical redaction already exists for that field.');
     }
+    const activeSet = new Set(minutes.active_redaction_ids || []);
+    activeSet.add(record.id);
+    minutes.active_redaction_ids = Array.from(activeSet);
     this.store.save();
 
     this.logAudit({
@@ -565,7 +684,7 @@ export class SecureMeetService {
       action: 'redaction.manual_create',
       resourceType: 'redaction',
       resourceId: record.id,
-      metadata: { minute_id: minutes.id, field_path, sensitivity_level: level },
+      metadata: { minute_id: minutes.id, field_path: fieldPath, sensitivity_level: level },
     });
     return {
       id: record.id,
@@ -580,9 +699,9 @@ export class SecureMeetService {
   }
 
   // ---- Hierarchy Projection ----
-  getAllowedRedactionIds(user, minuteId) {
+  getAllowedRedactionIds(user, minutes) {
     const nowMs = Date.now();
-    const minuteRedactions = this.store.state.redactions.filter((r) => r.minute_id === minuteId);
+    const activeRedactions = this.getActiveRedactions(minutes);
     const allowed = new Set();
     const disclosedIds = [];
 
@@ -595,7 +714,7 @@ export class SecureMeetService {
     }
     if (changed) this.store.save();
 
-    for (const r of minuteRedactions) {
+    for (const r of activeRedactions) {
       if (canSeeOriginalByRole(user.role_level, r.sensitivity_level)) {
         allowed.add(r.id);
         continue;
@@ -618,9 +737,9 @@ export class SecureMeetService {
 
   projectMinutesForUser(user, minutes) {
     if (!minutes) return null;
-    const redactions = this.store.state.redactions.filter((r) => r.minute_id === minutes.id);
-    const allowedIds = this.getAllowedRedactionIds(user, minutes.id);
-    const raw = structuredClone(minutes.content);
+    const redactions = this.getActiveRedactions(minutes);
+    const allowedIds = this.getAllowedRedactionIds(user, minutes);
+    const raw = normalizeMinutesContent(structuredClone(minutes.content), minutes.content);
     const redactionSummary = [];
 
     const maskField = (value, fieldPath) => {
@@ -633,42 +752,66 @@ export class SecureMeetService {
       return text;
     };
 
+    const projectTextArray = (field) => {
+      const texts = [];
+      const ids = [];
+      for (const entry of raw[field] || []) {
+        const { id, text } = asTextItem(entry);
+        ids.push(id);
+        texts.push(maskField(text, `${field}:${id}`));
+      }
+      return { texts, ids };
+    };
+
+    const attendees = projectTextArray('attendees');
+    const apologies = projectTextArray('apologies');
+    const decisions = projectTextArray('decisions');
+
     const projected = {
       title: maskField(raw.title || '', 'title'),
       date: raw.date,
       venue: maskField(raw.venue || '', 'venue'),
-      attendees: (raw.attendees || []).map((item, i) => maskField(item, `attendees[${i}]`)),
-      apologies: (raw.apologies || []).map((item, i) => maskField(item, `apologies[${i}]`)),
+      attendees: attendees.texts,
+      apologies: apologies.texts,
       next_meeting_date: raw.next_meeting_date,
+    };
+
+    const itemIds = {
+      attendees: attendees.ids,
+      apologies: apologies.ids,
+      agenda_items: [],
+      discussions: [],
+      decisions: decisions.ids,
+      action_items: [],
     };
 
     if (user.role_level <= ROLE_LEVELS.STAFF) {
       projected.summary = maskField(raw.summary || '', 'summary');
-      projected.agenda_items = (raw.agenda_items || []).map((item, i) =>
-        maskField(item, `agenda_items[${i}]`)
-      );
+      const agenda = projectTextArray('agenda_items');
+      projected.agenda_items = agenda.texts;
+      itemIds.agenda_items = agenda.ids;
     } else {
       projected.summary = 'Guest view: showing public decisions and action items only.';
       projected.agenda_items = [];
     }
 
     if (user.role_level <= ROLE_LEVELS.MANAGER) {
-      projected.discussions = (raw.discussions || []).map((item, i) =>
-        maskField(item, `discussions[${i}]`)
-      );
+      const discussions = projectTextArray('discussions');
+      projected.discussions = discussions.texts;
+      itemIds.discussions = discussions.ids;
     } else {
       projected.discussions = [];
     }
 
-    projected.decisions = (raw.decisions || []).map((item, i) =>
-      maskField(item, `decisions[${i}]`)
-    );
-    projected.action_items = (raw.action_items || []).map((item, i) => ({
-      ...item,
-      task: maskField(item.task || '', `action_items[${i}].task`),
-      owner: maskField(item.owner || '', `action_items[${i}].owner`),
-      deadline: maskField(item.deadline || '', `action_items[${i}].deadline`),
-    }));
+    projected.decisions = decisions.texts;
+    projected.action_items = (raw.action_items || []).map((item) => {
+      itemIds.action_items.push(item.id);
+      return {
+        task: maskField(item.task || '', `action_items:${item.id}.task`),
+        owner: maskField(item.owner || '', `action_items:${item.id}.owner`),
+        deadline: maskField(item.deadline || '', `action_items:${item.id}.deadline`),
+      };
+    });
 
     return {
       id: minutes.id,
@@ -676,9 +819,55 @@ export class SecureMeetService {
       version: minutes.version,
       updated_at: minutes.updated_at,
       content: projected,
+      item_ids: itemIds,
       redactions: redactionSummary,
       disclosed_redaction_ids: allowedIds.disclosedIds || [],
       access_tier: getRoleName(user.role_level),
+    };
+  }
+
+  getExportMetadata(actor, view) {
+    const exportedAt = new Date().toISOString();
+    const disclosedIds = view.minutes?.disclosed_redaction_ids || [];
+    const disclosures = disclosedIds
+      .map((redactionId) => {
+        const req = this.store.state.disclosure_requests.find(
+          (r) =>
+            r.user_id === actor.id &&
+            r.redaction_id === redactionId &&
+            r.status === 'approved'
+        );
+        const red = this.store.state.redactions.find((r) => r.id === redactionId);
+        return req
+          ? {
+              id: req.id,
+              redaction_id: redactionId,
+              entity_type: red?.entity_type || req.entity_type,
+              expires_at: req.expires_at,
+            }
+          : null;
+      })
+      .filter(Boolean);
+
+    const documentHash = sha256Hex(
+      JSON.stringify({
+        meeting_id: view.meeting?.id,
+        minute_id: view.minutes?.id || null,
+        version: view.minutes?.version ?? 0,
+        viewer_id: actor.id,
+        exported_at: exportedAt,
+        disclosed_redaction_ids: disclosedIds,
+        content: view.minutes?.content || null,
+      })
+    );
+
+    return {
+      viewerName: actor.name,
+      viewerEmail: actor.email,
+      viewerRole: view.minutes?.access_tier || getRoleName(actor.role_level),
+      exportedAt,
+      documentHash,
+      disclosures,
     };
   }
 
@@ -775,12 +964,35 @@ export class SecureMeetService {
     if (!target) throw new HttpError(404, `Version v${targetVersion} not found.`);
 
     const previousVersion = minutes.version;
-    const restoredContent = structuredClone(target.content);
+    const restoredContent = normalizeMinutesContent(structuredClone(target.content), target.content);
     const diff = diffMinutes(minutes.content, restoredContent);
     const now = new Date().toISOString();
 
+    // Restore target version's redaction snapshot + re-scan + preserve manual redactions
+    const restoredActiveIds = new Set(Array.isArray(target.redaction_ids) ? target.redaction_ids : []);
+    const rescanned = scanMinutesForRedactions({
+      minuteId: minutes.id,
+      content: restoredContent,
+      createdBy: actor.id,
+    });
+    const { matchedIds } = this.addRedactionsDeduped(minutes.id, rescanned);
+    for (const id of matchedIds) restoredActiveIds.add(id);
+
+    for (const r of this.store.state.redactions) {
+      if (r.minute_id !== minutes.id || r.source !== 'manual') continue;
+      if (r.field_path === '*') {
+        restoredActiveIds.add(r.id);
+        continue;
+      }
+      const fieldText = readFieldAtPath(restoredContent, r.field_path);
+      if (fieldText !== null && fieldText.includes(revealRedaction(r))) {
+        restoredActiveIds.add(r.id);
+      }
+    }
+
     minutes.version += 1;
     minutes.content = restoredContent;
+    minutes.active_redaction_ids = Array.from(restoredActiveIds);
     minutes.updated_at = now;
 
     const newVersionRecord = {
@@ -788,6 +1000,7 @@ export class SecureMeetService {
       minute_id: minutes.id,
       version: minutes.version,
       content: structuredClone(restoredContent),
+      redaction_ids: [...minutes.active_redaction_ids],
       summary_note: `Rollback to v${target.version}`,
       diff,
       changed_by: actor.id,
@@ -795,14 +1008,6 @@ export class SecureMeetService {
       created_at: now,
     };
     this.store.state.minutes_versions.push(newVersionRecord);
-
-    // Ensure restored content is auto-scanned while preserving manual redactions
-    const rescanned = scanMinutesForRedactions({
-      minuteId: minutes.id,
-      content: restoredContent,
-      createdBy: actor.id,
-    });
-    this.addRedactionsDeduped(minutes.id, rescanned);
     this.store.save();
 
     this.logAudit({
@@ -814,15 +1019,33 @@ export class SecureMeetService {
         from_version: previousVersion,
         restored_from: target.version,
         new_version: minutes.version,
+        active_redaction_count: minutes.active_redaction_ids.length,
       },
     });
-    return newVersionRecord;
+    const projected = this.projectMinutesForUser(actor, minutes);
+    return {
+      id: newVersionRecord.id,
+      minute_id: newVersionRecord.minute_id,
+      version: newVersionRecord.version,
+      summary_note: newVersionRecord.summary_note,
+      diff: newVersionRecord.diff,
+      changed_by: newVersionRecord.changed_by,
+      changed_by_name: newVersionRecord.changed_by_name,
+      created_at: newVersionRecord.created_at,
+      content: projected.content,
+      redactions: projected.redactions,
+      access_tier: projected.access_tier,
+    };
   }
 
   // ---- Disclosure Workflow ----
   requestDisclosure(actor, { redaction_id, reason }) {
     const redaction = this.store.state.redactions.find((r) => r.id === redaction_id);
     if (!redaction) throw new HttpError(404, 'Redaction item not found.');
+    const minutes = this.store.state.minutes.find((m) => m.id === redaction.minute_id);
+    if (minutes && Array.isArray(minutes.active_redaction_ids) && !minutes.active_redaction_ids.includes(redaction.id)) {
+      throw new HttpError(404, 'Redaction item is not active on the current version.');
+    }
     if (!reason || !String(reason).trim()) {
       throw new HttpError(400, 'A justification reason is required.');
     }
